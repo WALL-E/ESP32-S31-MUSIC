@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>ESP32-S31 蓝牙音乐播放器</title>
+<style>
+  :root{
+    --bg:#f4f6fb; --card:#fff; --ink:#1c2333; --muted:#6b768d;
+    --line:#e6eaf2; --brand:#2563eb; --brand-soft:#e8f0ff;
+    --ok:#0f9d58; --ok-soft:#e6f6ee; --warn:#d97706; --warn-soft:#fff4e5;
+    --danger:#dc2626; --shadow:0 6px 24px rgba(20,35,70,.07);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+       padding-bottom:112px}
+  header{background:linear-gradient(135deg,#162447,#244a8c);color:#fff;padding:22px 18px 28px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{width:42px;height:42px;border-radius:12px;background:rgba(255,255,255,.16);
+        display:flex;align-items:center;justify-content:center;font-size:22px}
+  h1{margin:0;font-size:19px;font-weight:700;letter-spacing:.2px}
+  .sub{font-size:12px;opacity:.78;margin-top:3px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .chip{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.18);
+        border-radius:999px;padding:5px 11px;font-size:12px}
+  .chip b{font-weight:600}
+  main{max-width:640px;margin:-14px auto 0;padding:0 14px}
+  .card{background:var(--card);border-radius:16px;box-shadow:var(--shadow);
+        padding:16px;margin-bottom:14px;border:1px solid var(--line)}
+  .card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px}
+  .card-head h2{margin:0;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .card-head h2 span{font-size:17px}
+  .tag{font-size:11px;padding:4px 9px;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-weight:600}
+  .tag.ok{background:var(--ok-soft);color:var(--ok)}
+  .tag.warn{background:var(--warn-soft);color:var(--warn)}
+  .hint{background:#eef4ff;color:#2d4a85;border:1px solid #d6e4ff;border-radius:10px;
+        padding:9px 12px;font-size:12px;line-height:1.5;margin-bottom:14px}
+  .btn{border:0;border-radius:10px;padding:10px 15px;font-size:13px;font-weight:600;
+       cursor:pointer;transition:.15s;background:var(--brand);color:#fff}
+  .btn:active{transform:scale(.97)}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .btn.ghost{background:#f1f4fa;color:var(--ink)}
+  .btn.danger{background:#feecec;color:var(--danger)}
+  .btn.small{padding:7px 12px;font-size:12px;border-radius:8px}
+  .row{display:flex;align-items:center;gap:10px}
+  .connected{background:var(--ok-soft);border:1px solid #bfe8d1;border-radius:12px;
+             padding:12px 14px;margin-bottom:12px}
+  .connected .name{font-weight:700;font-size:14px}
+  .connected .addr{color:var(--muted);font-size:11px;margin-top:3px;font-family:ui-monospace,monospace}
+  .codec-box{margin-top:11px;padding-top:11px;border-top:1px dashed #bfe8d1}
+  .codec-title{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:#11633c;margin-bottom:8px}
+  .codec-title .badge{margin-left:0;background:#d9f2e3;color:#0f7a45}
+  .codec-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+  .codec-cell{background:rgba(255,255,255,.72);border:1px solid #cdebd9;border-radius:9px;
+              padding:7px 9px;min-width:0}
+  .codec-cell span{display:block;font-size:10px;color:var(--muted);margin-bottom:2px}
+  .codec-cell b{display:block;font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .codec-note{margin-top:8px;font-size:11px;color:#3d6b54;line-height:1.5;
+              font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  @media (max-width:420px){.codec-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .ssp{background:var(--warn-soft);border:1px solid #f6d7a7;border-radius:10px;
+       padding:10px 12px;font-size:13px;color:#8a4b06;margin-bottom:12px}
+  .ssp code{font-size:20px;font-weight:800;letter-spacing:3px;color:#b45309}
+  .error{background:#feecec;border:1px solid #f8c4c4;color:#a51c1c;border-radius:10px;
+         padding:9px 12px;font-size:12px;margin-bottom:12px}
+  .list{display:flex;flex-direction:column;gap:8px}
+  .item{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);
+        border-radius:11px;background:#fbfcfe}
+  .item.active{border-color:#93b8ff;background:#f0f6ff}
+  .item .grow{flex:1;min-width:0}
+  .item .title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .item .meta{font-size:11px;color:var(--muted);margin-top:3px;font-family:ui-monospace,monospace}
+  .actions{display:flex;flex-direction:column;gap:6px;flex-shrink:0}
+  .actions .btn{white-space:nowrap}
+  .badge{font-size:10px;background:#e9f7ef;color:#0f9d58;padding:2px 6px;border-radius:5px;margin-left:6px;font-family:inherit}
+  .empty{text-align:center;color:var(--muted);font-size:13px;padding:18px 8px;line-height:1.6}
+  .lib-head{cursor:pointer}
+  .lib-head .head-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .lib-toggle{border:0;background:#f1f4fa;color:var(--ink);border-radius:8px;padding:5px 10px;
+              font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit}
+  .lib-toggle:hover{background:#e7ecf6}
+  .lib-summary{background:#f7f9fd;border:1px solid var(--line);border-radius:11px;padding:10px 12px;
+               font-size:12px;color:var(--muted);line-height:1.7}
+  .lib-summary b{color:var(--ink);font-weight:600}
+  .lib-tools{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  .lib-search{flex:1;min-width:0;border:1px solid var(--line);border-radius:10px;padding:9px 12px;
+              font-size:13px;outline:none;background:#fbfcfe;color:var(--ink);font-family:inherit}
+  .lib-search:focus{border-color:#93b8ff;background:#fff}
+  .lib-meta{font-size:11px;color:var(--muted);white-space:nowrap;flex-shrink:0}
+  .song-scroll{max-height:360px;overflow-y:auto;padding-right:2px;-webkit-overflow-scrolling:touch}
+  .lib-more{width:100%;margin-top:9px}
+  .sub-head{margin:14px 0 8px;font-size:12px;color:var(--muted);font-weight:600}
+  .progress{height:6px;background:#e9edf5;border-radius:99px;overflow:hidden;margin-top:8px}
+  .progress > div{height:100%;background:linear-gradient(90deg,#3b82f6,#06b6d4);width:0%;transition:width .3s}
+  .time{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:5px}
+  .up-drop{border:1.5px dashed #c3d1e8;border-radius:12px;padding:14px 12px;text-align:center;
+           background:#fafbff;transition:.15s;margin-bottom:12px}
+  .up-drop.over{border-color:var(--brand);background:var(--brand-soft)}
+  .up-tip{font-size:11px;color:var(--muted);margin-top:9px;line-height:1.5}
+  .up-item .meta.ok{color:var(--ok)}
+  .up-item .meta.bad{color:var(--danger)}
+  .up-item .meta.cancel{color:var(--muted)}
+  .player{position:fixed;left:0;right:0;bottom:0;background:rgba(255,255,255,.96);
+          backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:11px 14px calc(11px + env(safe-area-inset-bottom));
+          box-shadow:0 -6px 24px rgba(20,35,70,.08);z-index:20}
+  .player-inner{max-width:640px;margin:0 auto}
+  .song-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .song-line .title{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .song-line .state{font-size:11px;color:var(--muted);white-space:nowrap}
+  .toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#1c2333;color:#fff;
+         padding:10px 16px;border-radius:10px;font-size:13px;z-index:50;opacity:0;transition:.25s;pointer-events:none}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">&#9835;</div>
+    <div>
+      <h1>ESP32-S31 蓝牙音乐</h1>
+      <div class="sub">连接蓝牙音响 · 播放 U 盘 MP3 / FLAC 曲库</div>
+    </div>
+  </div>
+  <div class="chips">
+    <span class="chip">以太网 <b id="eth">未连接</b></span>
+    <span class="chip">U盘 <b id="usb">未挂载</b></span>
+    <span class="chip">地址 <b id="ip">192.168.4.1</b></span>
+  </div>
+</header>
+
+<main>
+  <div class="hint">已通过网线连接开发板。连接蓝牙音响后将<b>自动随机循环播放全部 MP3 / FLAC</b>；可在「已配对设备」中把某个音响<b>设为默认设备</b>，设备每次启动后都会<b>每 5 秒自动尝试连接</b>它。若无法打开本页，请将电脑以太网口设为 <b>192.168.4.100</b>（掩码 255.255.255.0），再访问 <b>http://192.168.4.1</b>。</div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2><span>&#128266;</span> 蓝牙音响</h2>
+      <span class="tag" id="bt-state">初始化中</span>
+    </div>
+
+    <div class="ssp" id="ssp-box" style="display:none">
+      请在音响上确认配对码：<code id="ssp-code"></code>
+    </div>
+    <div class="error" id="bt-error" style="display:none"></div>
+
+    <div class="connected" id="connected-box" style="display:none">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <div style="min-width:0">
+          <div class="name" id="peer-name"></div>
+          <div class="addr" id="peer-addr"></div>
+        </div>
+        <button class="btn danger small" id="btn-disconnect">断开</button>
+      </div>
+      <div class="codec-box" id="codec-box">
+        <div class="codec-title">蓝牙音频协商结果 <span class="badge" id="codec-badge">SBC</span></div>
+        <div class="codec-grid">
+          <div class="codec-cell"><span>采样率</span><b id="c-rate">协商中…</b></div>
+          <div class="codec-cell"><span>声道模式</span><b id="c-mode">—</b></div>
+          <div class="codec-cell"><span>块长</span><b id="c-blocks">—</b></div>
+          <div class="codec-cell"><span>子带数</span><b id="c-subbands">—</b></div>
+          <div class="codec-cell"><span>比特分配</span><b id="c-alloc">—</b></div>
+          <div class="codec-cell"><span>Bitpool 范围</span><b id="c-bitpool">—</b></div>
+        </div>
+        <div class="codec-note" id="c-note"></div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-bottom:12px">
+      <button class="btn" id="btn-scan" style="flex:1">扫描附近蓝牙设备</button>
+    </div>
+    <div class="list" id="device-list"><div class="empty">点击上方按钮搜索附近的蓝牙音响</div></div>
+    <div class="sub-head">已配对设备</div>
+    <div class="list" id="paired-list"><div class="empty">暂无已配对设备</div></div>
+  </section>
+
+  <section class="card" id="lib-card">
+    <div class="card-head lib-head" id="lib-head">
+      <h2><span>&#9835;</span> 音乐曲库（MP3 / FLAC · 随机循环）</h2>
+      <div class="head-right">
+        <span class="tag" id="song-count">0 首</span>
+        <button class="lib-toggle" id="lib-toggle" type="button">展开 &#9662;</button>
+      </div>
+    </div>
+    <div class="lib-summary" id="lib-summary">正在读取曲库…</div>
+    <div id="lib-body" style="display:none">
+      <div class="lib-tools">
+        <input class="lib-search" id="song-search" type="search" maxlength="40" autocomplete="off" placeholder="搜索歌名">
+        <span class="lib-meta" id="lib-meta"></span>
+      </div>
+      <div class="list song-scroll" id="song-list"><div class="empty">正在读取曲库…</div></div>
+      <button class="btn ghost small lib-more" id="song-more" type="button" style="display:none"></button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2><span>&#8679;</span> 上传音乐到 U 盘</h2>
+      <span class="tag" id="usb-free">剩余空间 —</span>
+    </div>
+    <div class="up-drop" id="up-drop">
+      <input type="file" id="up-input" accept=".mp3,.flac,audio/mpeg,audio/flac" multiple style="display:none">
+      <button class="btn" id="btn-pick">选择音乐文件（MP3 / FLAC）</button>
+      <div class="up-tip">也可以把文件拖到这里 · 单文件最大 200 MB · 重名自动加序号不覆盖 · 播放中自动限速以防断音</div>
+    </div>
+    <div class="list" id="up-list"></div>
+  </section>
+</main>
+
+<div class="player">
+  <div class="player-inner">
+    <div class="song-line">
+      <div class="title" id="now-playing">等待蓝牙连接</div>
+      <div class="state" id="player-state">空闲</div>
+    </div>
+    <div class="progress"><div id="progress-bar"></div></div>
+    <div class="time"><span id="elapsed">0:00</span><span id="duration">0:00</span></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastDevicesSig = '';
+let lastPairedSig = '';
+let lastState = null;
+
+// Classic-BT inquiry monopolizes the shared 2.4G radio, so HTTP is unresponsive
+// while the board is scanning. Keep the UI calm during that window instead of
+// hammering failing requests and popping network-error toasts.
+const SCAN_WAIT_MS = 14000;
+let scanningUntil = 0;
+function isScanning(){ return Date.now() < scanningUntil; }
+
+function toast(msg){
+  const t = $('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove('show'), 2200);
+}
+async function api(path, body, opts){
+  const silent = !!(opts && opts.silent);
+  try{
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    const opt = path.startsWith('/api/')
+      ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {}), signal: ctl.signal}
+      : {signal: ctl.signal};
+    const r = await fetch(path, opt);
+    clearTimeout(timer);
+    const j = await r.json();
+    if (!j.ok && !silent) toast(j.error || '操作失败');
+    return j;
+  }catch(e){
+    if (!silent && !isScanning()) toast('网络连接失败');
+    return null;
+  }
+}
+function fmtTime(s){
+  s = Math.max(0, Math.floor(s || 0));
+  return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+}
+function fmtSize(b){
+  b = Number(b) || 0;
+  if (b >= 1073741824) return (b/1073741824).toFixed(1) + ' GB';
+  if (b >= 1048576) return (b/1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(b/1024)) + ' KB';
+}
+function esc(s){
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderDevices(devices){
+  const sig = JSON.stringify(devices);
+  if (sig === lastDevicesSig) return;
+  lastDevicesSig = sig;
+  if (!devices.length){
+    $('device-list').innerHTML = '<div class="empty">未发现设备，请确认音响已开机后重新扫描</div>';
+    return;
+  }
+  $('device-list').innerHTML = devices.map(d => `
+    <div class="item">
+      <div class="grow">
+        <div class="title">${esc(d.name || d.addr)}${d.audio ? '<span class="badge">音频</span>' : ''}</div>
+        <div class="meta">${esc(d.addr)} · ${d.rssi} dBm</div>
+      </div>
+      <button class="btn small" data-connect="${esc(d.addr)}" data-name="${esc(d.name || '')}">连接</button>
+    </div>`).join('');
+  bindConnect('device-list');
+}
+
+function bindConnect(rootId){
+  document.querySelectorAll('#' + rootId + ' [data-connect]').forEach(btn => btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = '连接中';
+    toast('正在连接 ' + (btn.dataset.name || btn.dataset.connect));
+    await api('/api/connect', {addr: btn.dataset.connect, name: btn.dataset.name}, {silent: true});
+    refresh();
+  });
+}
+
+function renderPaired(paired, defAddr){
+  const sig = JSON.stringify(paired) + '|' + (defAddr || '');
+  if (sig === lastPairedSig) return;
+  lastPairedSig = sig;
+  if (!paired.length){
+    $('paired-list').innerHTML = '<div class="empty">暂无已配对设备，连接过的音响会出现在这里</div>';
+    return;
+  }
+  const def = (defAddr || '').toLowerCase();
+  $('paired-list').innerHTML = paired.map(d => {
+    const isDef = def && d.addr.toLowerCase() === def;
+    return `
+    <div class="item">
+      <div class="grow">
+        <div class="title">${esc(d.name || d.addr)}${isDef ? '<span class="badge">默认设备</span>' : ''}</div>
+        <div class="meta">${esc(d.addr)} · 已配对</div>
+      </div>
+      <div class="actions">
+        <button class="btn small" data-connect="${esc(d.addr)}" data-name="${esc(d.name || '')}">连接</button>
+        ${isDef
+          ? '<button class="btn ghost small" disabled>默认设备</button>'
+          : `<button class="btn ghost small" data-default="${esc(d.addr)}" data-name="${esc(d.name || '')}">设置为默认设备</button>`}
+      </div>
+    </div>`;
+  }).join('');
+  bindConnect('paired-list');
+  document.querySelectorAll('#paired-list [data-default]').forEach(btn => btn.onclick = async () => {
+    btn.disabled = true;
+    const j = await api('/api/default_device', {addr: btn.dataset.default, name: btn.dataset.name});
+    if (j && j.ok) toast('已设为默认设备，每 5 秒自动尝试连接');
+    refresh();
+  });
+  if (lastState) syncConnectButtons(lastState);
+}
+
+function syncConnectButtons(s){
+  document.querySelectorAll('[data-connect]').forEach(btn => {
+    const addr = btn.dataset.connect;
+    if (s.bt_state === 3 || s.bt_state === 5){
+      btn.disabled = true;
+      btn.textContent = (addr === s.peer_addr) ? (s.bt_state === 3 ? '连接中' : '断开中') : '连接';
+    } else if (s.bt_connected && addr === s.peer_addr){
+      btn.disabled = true;
+      btn.textContent = '已连接';
+    } else {
+      btn.disabled = false;
+      btn.textContent = '连接';
+    }
+  });
+}
+
+// ---------- Song library: paged loading, server-side search, collapsible ----------
+// /api/status only carries song_count + lib_ver + current song. The list itself
+// comes from /api/songs in pages, is fetched only when needed (expanded or
+// lib_ver changed) and is patched in place when the track changes (no full
+// re-render on every poll).
+const SONG_PAGE = 50;
+const LIB_AUTO_EXPAND_MAX = 10;   // <= this many songs: expanded by default
+const lib = {
+  expanded: false,
+  userSet: false,
+  ver: 0,
+  loadedVer: -1,
+  loaded: false,
+  count: 0,
+  total: 0,
+  songs: [],
+  query: '',
+  loading: false,
+  failed: false,
+  reqSeq: 0,
+  searchTimer: 0,
+  cur: -2,
+  shownCur: -2,
+  curName: '',
+  summaryHtml: '',
+  pendingScroll: false,
+};
+
+try {
+  const v = localStorage.getItem('libExpanded');
+  if (v === '1' || v === '0'){ lib.userSet = true; lib.expanded = (v === '1'); }
+} catch (e) {}
+
+function libRowHtml(s){
+  const on = s.index === lib.cur;
+  return `<div class="item${on ? ' active' : ''}" data-idx="${s.index}">
+      <div class="grow">
+        <div class="title"><span>${esc(s.name)}</span><span class="badge"${on ? '' : ' style="display:none"'}>正在播放</span></div>
+        <div class="meta"><span>${fmtSize(s.size)}</span><span class="curmark"${on ? '' : ' style="display:none"'}> · 当前歌曲</span></div>
+      </div>
+    </div>`;
+}
+
+function updateLibMeta(){
+  const shown = lib.songs.length;
+  let text = '';
+  if (lib.loading) text = '加载中…';
+  else if (lib.failed) text = '加载失败';
+  else if (lib.query) text = '匹配 ' + lib.total + ' 首';
+  else if (lib.total > SONG_PAGE && shown < lib.total) text = '已显示 ' + shown + ' / ' + lib.total + ' 首';
+  $('lib-meta').textContent = text;
+  const more = $('song-more');
+  if (shown < lib.total){
+    more.style.display = 'block';
+    more.disabled = lib.loading;
+    more.textContent = lib.loading ? '加载中…' : ('加载更多（还有 ' + (lib.total - shown) + ' 首）');
+  } else {
+    more.style.display = 'none';
+  }
+}
+
+function renderSongRows(){
+  lib.shownCur = lib.cur;
+  const box = $('song-list');
+  if (!lib.songs.length){
+    if (lib.loading){
+      box.innerHTML = '<div class="empty">正在读取曲库…</div>';
+    } else if (lib.failed){
+      box.innerHTML = '<div class="empty">曲库加载失败，稍后自动重试</div>';
+    } else if (lib.query){
+      box.innerHTML = `<div class="empty">没有匹配「${esc(lib.query)}」的歌曲</div>`;
+    } else {
+      box.innerHTML = '<div class="empty">未找到音频文件，请将 MP3 / FLAC 文件放入 U 盘根目录并插入开发板</div>';
+    }
+  } else {
+    box.innerHTML = lib.songs.map(libRowHtml).join('');
+  }
+  updateLibMeta();
+}
+
+function appendSongRows(rows){
+  if (!rows.length) return;
+  const box = $('song-list');
+  if (box.querySelector('.empty')) box.innerHTML = '';
+  box.insertAdjacentHTML('beforeend', rows.map(libRowHtml).join(''));
+}
+
+function updateActiveSong(){
+  if (lib.cur === lib.shownCur) return;
+  lib.shownCur = lib.cur;
+  const box = $('song-list');
+  const prev = box.querySelector('.item.active');
+  if (prev){
+    prev.classList.remove('active');
+    const b = prev.querySelector('.badge'); if (b) b.style.display = 'none';
+    const m = prev.querySelector('.curmark'); if (m) m.style.display = 'none';
+  }
+  if (lib.cur >= 0){
+    const el = box.querySelector('.item[data-idx="' + lib.cur + '"]');
+    if (el){
+      el.classList.add('active');
+      const b = el.querySelector('.badge'); if (b) b.style.display = '';
+      const m = el.querySelector('.curmark'); if (m) m.style.display = '';
+    }
+  }
+}
+
+function updateLibSummary(){
+  let html;
+  if (!lib.count){
+    html = '曲库为空 · 插入 U 盘或上传音乐后自动加入';
+  } else {
+    const cur = lib.curName ? ('当前播放：<b>' + esc(lib.curName) + '</b>') : '当前未播放';
+    html = cur + ' · 共 ' + lib.count + ' 首<br>点击右侧「展开」查看或搜索曲库';
+  }
+  if (html !== lib.summaryHtml){
+    lib.summaryHtml = html;
+    $('lib-summary').innerHTML = html;
+  }
+}
+
+function applyLibVisibility(){
+  $('lib-body').style.display = lib.expanded ? '' : 'none';
+  $('lib-summary').style.display = lib.expanded ? 'none' : 'block';
+  $('lib-toggle').textContent = lib.expanded ? '收起 \u25B4' : '展开 \u25BE';
+  if (!lib.expanded) updateLibSummary();
+}
+
+function scrollToActiveSong(){
+  if (!lib.expanded) return;
+  const el = $('song-list').querySelector('.item.active');
+  if (el) el.scrollIntoView({block:'nearest'});
+}
+
+async function fetchSongs(append){
+  if (append && lib.loading) return;
+  const seq = ++lib.reqSeq;
+  lib.loading = true;
+  lib.failed = false;
+  if (!append && !lib.songs.length) renderSongRows();
+  else updateLibMeta();
+  let url = '/api/songs?offset=' + (append ? lib.songs.length : 0) + '&limit=' + SONG_PAGE;
+  if (lib.query) url += '&q=' + encodeURIComponent(lib.query);
+  try{
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch(url, {cache:'no-store', signal: ctl.signal});
+    clearTimeout(timer);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    if (seq !== lib.reqSeq) return;
+    const rows = j.songs || [];
+    lib.ver = j.lib_ver || 0;
+    lib.loadedVer = lib.ver;
+    lib.loaded = true;
+    lib.loading = false;
+    lib.failed = false;
+    if (typeof j.song_count === 'number') lib.count = j.song_count;
+    lib.total = (typeof j.total === 'number') ? j.total : rows.length;
+    if (append){
+      appendSongRows(rows);
+      lib.songs = lib.songs.concat(rows);
+      updateLibMeta();
+    } else {
+      lib.songs = rows;
+      renderSongRows();
+    }
+    if (lib.pendingScroll){
+      lib.pendingScroll = false;
+      scrollToActiveSong();
+    }
+  }catch(e){
+    if (seq === lib.reqSeq){
+      lib.loading = false;
+      lib.failed = true;
+      updateLibMeta();
+      if (!lib.songs.length) renderSongRows();
+    }
+  }
+}
+
+function setLibExpanded(exp){
+  lib.expanded = exp;
+  lib.userSet = true;
+  try { localStorage.setItem('libExpanded', exp ? '1' : '0'); } catch (e) {}
+  applyLibVisibility();
+  if (exp){
+    if (!lib.loading && (!lib.loaded || lib.loadedVer !== lib.ver || lib.failed)){
+      lib.pendingScroll = true;
+      fetchSongs(false);
+    } else {
+      updateActiveSong();
+      scrollToActiveSong();
+    }
+  }
+}
+
+// Called on every /api/status tick: cheap unless the library version changed.
+function applyLibrary(s){
+  lib.count = s.song_count || 0;
+  lib.ver = s.lib_ver || 0;
+  lib.cur = (typeof s.current_song === 'number') ? s.current_song : -1;
+  lib.curName = s.current_song_name || '';
+  $('song-count').textContent = lib.count + ' 首';
+
+  if (!lib.userSet){
+    lib.expanded = lib.count <= LIB_AUTO_EXPAND_MAX;
+  }
+  applyLibVisibility();
+  if (lib.expanded){
+    if (!lib.loading && (!lib.loaded || lib.loadedVer !== lib.ver || lib.failed)){
+      fetchSongs(false);
+    }
+    updateActiveSong();
+  }
+}
+
+$('lib-head').onclick = () => setLibExpanded(!lib.expanded);
+$('song-more').onclick = () => fetchSongs(true);
+$('song-search').addEventListener('input', () => {
+  const q = $('song-search').value.trim();
+  clearTimeout(lib.searchTimer);
+  lib.searchTimer = setTimeout(() => {
+    if (q === lib.query) return;
+    lib.query = q;
+    fetchSongs(false);
+  }, 220);
+});
+
+function renderCodec(s){
+  const rate = s.a2d_rate || 0;
+  const ch = s.a2d_channels || 0;
+  const blocks = s.sbc_block_len || 0;
+  const sub = s.sbc_subbands || 0;
+  const bpMin = s.sbc_bitpool_min || 0;
+  const bpMax = s.sbc_bitpool_max || 0;
+  const modeMap = {
+    Stereo: '立体声（Stereo）',
+    JointStereo: '联合立体声（JointStereo）',
+    DualChannel: '双声道（DualChannel）',
+    Mono: '单声道（Mono）'
+  };
+  $('codec-badge').textContent = s.codec || 'SBC';
+  $('c-rate').textContent = rate ? ((rate / 1000).toFixed(1).replace('.0', '') + ' kHz（' + rate + ' Hz）') : '协商中…';
+  $('c-mode').textContent = s.sbc_mode ? (modeMap[s.sbc_mode] || s.sbc_mode) : '—';
+  $('c-blocks').textContent = blocks ? (blocks + ' blocks') : '—';
+  $('c-subbands').textContent = sub ? (sub + ' subbands') : '—';
+  $('c-alloc').textContent = s.sbc_alloc || '—';
+  $('c-bitpool').textContent = (bpMin || bpMax) ? (bpMin + ' – ' + bpMax) : '—';
+  if (rate && ch && blocks && sub && bpMax){
+    const mode = s.sbc_mode || 'Stereo';
+    const jointExtra = mode === 'JointStereo' ? sub : 0;
+    const frameBytes = 4 + (4 * sub * ch) / 8 + (jointExtra + blocks * bpMax) / 8;
+    const frameMs = blocks * sub * 8 / rate * 1000;
+    const kbps = frameBytes * 8 * rate / (blocks * sub * 8) / 1000;
+    $('c-note').textContent = '按 bitpool ' + bpMax + ' 计算：每帧 ' + frameBytes + ' 字节 · '
+      + frameMs.toFixed(1) + ' ms · 约 ' + kbps.toFixed(0) + ' kbps';
+  } else {
+    $('c-note').textContent = '';
+  }
+}
+
+// ---------- Upload to U disk (dedicated upload server on port 8081) ----------
+const UPLOAD_PORT = 8081;
+const UPLOAD_MAX = 200 * 1024 * 1024;
+const uploadQueue = [];
+let uploadBusy = false;
+
+function upText(it){
+  switch (it.status){
+    case 'wait': return '等待上传';
+    case 'sending': return '上传中 ' + (it.pct || 0) + '%';
+    case 'done': return '已完成';
+    case 'error': return '失败：' + (it.error || '未知错误');
+    case 'canceled': return '已取消';
+    default: return '';
+  }
+}
+function upMetaClass(st){
+  return st === 'done' ? ' ok' : (st === 'error' ? ' bad' : (st === 'canceled' ? ' cancel' : ''));
+}
+
+function renderUploads(){
+  const box = $('up-list');
+  if (!uploadQueue.length){ box.innerHTML = ''; return; }
+  box.innerHTML = uploadQueue.map((it, i) => `
+    <div class="item up-item">
+      <div class="grow">
+        <div class="title">${esc(it.file.name)}</div>
+        <div class="meta${upMetaClass(it.status)}" id="up-meta-${i}">${fmtSize(it.file.size)} · ${esc(upText(it))}</div>
+        <div class="progress"><div id="up-bar-${i}" style="width:${it.pct || 0}%"></div></div>
+      </div>
+      ${(it.status === 'wait' || it.status === 'sending')
+        ? `<div class="actions"><button class="btn ghost small" data-upcancel="${i}">取消</button></div>` : ''}
+    </div>`).join('');
+  document.querySelectorAll('[data-upcancel]').forEach(b => b.onclick = () => cancelUpload(+b.dataset.upcancel));
+}
+
+function updateUploadItem(i){
+  const it = uploadQueue[i];
+  if (!it) return;
+  const meta = $('up-meta-' + i);
+  if (meta){
+    meta.textContent = fmtSize(it.file.size) + ' · ' + upText(it);
+    meta.className = 'meta' + upMetaClass(it.status);
+  }
+  const bar = $('up-bar-' + i);
+  if (bar) bar.style.width = (it.pct || 0) + '%';
+}
+
+function addUploadFiles(list){
+  let added = 0;
+  for (const f of Array.from(list || [])){
+    if (!/\.(mp3|flac)$/i.test(f.name)){ toast('已忽略不支持的文件：' + f.name); continue; }
+    if (f.size <= 0){ toast('文件为空：' + f.name); continue; }
+    if (f.size > UPLOAD_MAX){ toast('超过 200 MB 上限：' + f.name); continue; }
+    uploadQueue.push({file: f, status: 'wait', pct: 0, error: '', xhr: null});
+    added++;
+  }
+  if (added){
+    renderUploads();
+    startNextUpload();
+  }
+}
+
+function startNextUpload(){
+  if (uploadBusy) return;
+  const idx = uploadQueue.findIndex(it => it.status === 'wait');
+  if (idx < 0) return;
+  const it = uploadQueue[idx];
+  uploadBusy = true;
+  it.status = 'sending'; it.pct = 0; it.error = '';
+  renderUploads();
+
+  const xhr = new XMLHttpRequest();
+  it.xhr = xhr;
+  const url = 'http://' + location.hostname + ':' + UPLOAD_PORT + '/upload?name='
+            + encodeURIComponent(it.file.name) + '&size=' + it.file.size;
+  xhr.open('PUT', url, true);
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = e => {
+    if (it.status !== 'sending' || !e.lengthComputable) return;
+    const p = Math.min(99, Math.round(e.loaded * 100 / e.total));
+    if (p !== it.pct){ it.pct = p; updateUploadItem(idx); }
+  };
+  xhr.onload = () => {
+    let j = null;
+    try { j = JSON.parse(xhr.responseText); } catch (e) {}
+    if (xhr.status === 200 && j && j.ok){
+      it.pct = 100; it.status = 'done';
+      toast('已上传：' + j.name);
+    } else {
+      it.status = 'error';
+      it.error = (j && j.error) ? j.error : ('HTTP ' + xhr.status);
+      toast('上传失败：' + it.error);
+    }
+    finishUpload(idx);
+  };
+  xhr.onerror = () => {
+    it.status = 'error'; it.error = '网络连接失败（确认网线已连接且 U 盘已插入）';
+    finishUpload(idx);
+  };
+  xhr.onabort = () => {
+    it.status = 'canceled'; it.error = '';
+    finishUpload(idx);
+  };
+  xhr.send(it.file);
+}
+
+function finishUpload(idx){
+  const it = uploadQueue[idx];
+  if (it) it.xhr = null;
+  uploadBusy = false;
+  renderUploads();
+  startNextUpload();
+  refresh();
+}
+
+function cancelUpload(i){
+  const it = uploadQueue[i];
+  if (!it) return;
+  if (it.status === 'wait'){
+    it.status = 'canceled';
+    renderUploads();
+  } else if (it.status === 'sending' && it.xhr){
+    it.xhr.abort();
+  }
+}
+
+function updateUploadHeader(s){
+  const tag = $('usb-free');
+  tag.className = 'tag';
+  if (s.uploading && s.upload_total > 0){
+    const p = Math.min(99, Math.round(s.upload_received * 100 / s.upload_total));
+    tag.textContent = '上传中 ' + p + '%';
+    tag.className = 'tag warn';
+  } else if (!s.usb_mounted){
+    tag.textContent = '未挂载 U 盘';
+    tag.className = 'tag warn';
+  } else if (s.usb_free_bytes > 0){
+    tag.textContent = '剩余 ' + fmtSize(s.usb_free_bytes);
+  } else {
+    tag.textContent = '剩余空间 —';
+  }
+  $('btn-pick').disabled = !s.usb_mounted;
+}
+
+const upDrop = $('up-drop');
+['dragenter', 'dragover'].forEach(ev => upDrop.addEventListener(ev, e => {
+  e.preventDefault(); e.stopPropagation(); upDrop.classList.add('over');
+}));
+['dragleave', 'dragend', 'drop'].forEach(ev => upDrop.addEventListener(ev, e => {
+  e.preventDefault(); e.stopPropagation(); upDrop.classList.remove('over');
+}));
+upDrop.addEventListener('drop', e => {
+  if (e.dataTransfer && e.dataTransfer.files) addUploadFiles(e.dataTransfer.files);
+});
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => e.preventDefault());
+$('btn-pick').onclick = () => $('up-input').click();
+$('up-input').onchange = e => {
+  addUploadFiles(e.target.files);
+  e.target.value = '';
+};
+
+function render(s){
+  $('eth').textContent = s.eth_link ? '已连接' : '未连接';
+  $('usb').textContent = s.usb_mounted ? '已挂载' : '未挂载';
+  $('ip').textContent = s.ip;
+  updateUploadHeader(s);
+
+  const btTag = $('bt-state');
+  btTag.textContent = s.bt_state_text;
+  btTag.className = 'tag' + (s.bt_connected ? ' ok' : (s.bt_state === 1 || s.bt_state === 3 ? ' warn' : ''));
+  $('btn-scan').disabled = (s.bt_state === 1);
+  $('btn-scan').textContent = (s.bt_state === 1) ? '扫描中...' : '扫描附近蓝牙设备';
+
+  $('ssp-box').style.display = s.ssp_code_valid ? 'block' : 'none';
+  if (s.ssp_code_valid) $('ssp-code').textContent = String(s.ssp_code).padStart(6,'0');
+  $('bt-error').style.display = s.bt_error ? 'block' : 'none';
+  $('bt-error').textContent = s.bt_error || '';
+
+  $('connected-box').style.display = s.bt_connected ? 'block' : 'none';
+  if (s.bt_connected){
+    $('peer-name').textContent = s.peer_name || '蓝牙音响';
+    $('peer-addr').textContent = s.peer_addr;
+    renderCodec(s);
+  }
+
+  lastState = s;
+  renderDevices(s.devices || []);
+  renderPaired(s.paired || [], s.default_addr || '');
+  syncConnectButtons(s);
+  applyLibrary(s);
+
+  $('now-playing').textContent = s.current_song_name || '等待蓝牙连接';
+  $('player-state').textContent = s.player_state_text + (s.bt_connected ? '' : ' · 未连接音响');
+  $('elapsed').textContent = fmtTime(s.elapsed_sec);
+  $('duration').textContent = fmtTime(s.duration_sec);
+  const pct = s.duration_sec > 0 ? Math.min(100, s.elapsed_sec * 100 / s.duration_sec) : 0;
+  $('progress-bar').style.width = pct + '%';
+}
+
+async function refresh(){
+  if (isScanning()) return;
+  try{
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch('/api/status', {cache:'no-store', signal: ctl.signal});
+    clearTimeout(timer);
+    if (r.ok) render(await r.json());
+  }catch(e){}
+}
+
+$('btn-scan').onclick = () => {
+  scanningUntil = Date.now() + SCAN_WAIT_MS;
+  $('btn-scan').disabled = true;
+  $('btn-scan').textContent = '扫描中...';
+  const btTag = $('bt-state');
+  btTag.textContent = '扫描中';
+  btTag.className = 'tag warn';
+  toast('正在搜索蓝牙设备（约 13 秒），期间页面暂不刷新');
+  fetch('/api/scan', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).catch(() => {});
+  setTimeout(async () => {
+    scanningUntil = 0;
+    await refresh();
+    toast('扫描完成');
+  }, SCAN_WAIT_MS);
+};
+$('btn-disconnect').onclick = async () => { await api('/api/disconnect'); refresh(); };
+
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>

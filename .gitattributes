@@ -1,0 +1,7 @@
+# Normalize text files to LF in the repository; keeps ESP-IDF sources clean on Windows
+* text=auto eol=lf
+*.bin binary
+*.png binary
+*.jpg binary
+*.mp3 binary
+*.flac binary

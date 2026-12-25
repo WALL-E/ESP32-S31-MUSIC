@@ -1,0 +1,19 @@
+# Build outputs
+/build/
+/sdkconfig.old
+*.log
+
+# ESP-IDF component manager cache (restored from idf_component.yml + dependencies.lock)
+/managed_components/
+
+# Workspace assistant memory
+/.workbuddy/
+
+# Old music samples kept locally; the firmware reads music from the USB drive
+/*.mp3
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
