@@ -51,6 +51,11 @@ static void wifi_yield_tick(void);
 
 static bool bt_work_dispatch(bt_work_cb_t cb, uint16_t event, void *param, size_t param_len)
 {
+    /* BT stack not brought up yet (s_work_queue is created late in bt_a2dp_init):
+       playback may already start on the onboard speaker before BT is ready. */
+    if (!s_work_queue) {
+        return false;
+    }
     bt_work_msg_t msg = {
         .cb = cb,
         .event = event,

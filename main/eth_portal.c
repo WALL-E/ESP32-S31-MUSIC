@@ -29,6 +29,7 @@
 #include "mp3_player.h"
 #include "wifi_portal.h"
 #include "eth_portal.h"
+#include "spk_out.h"
 
 #define TAG "PORTAL"
 
@@ -404,6 +405,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                   "\"sbc_mode\":\"%s\",\"sbc_block_len\":%u,\"sbc_subbands\":%u,\"sbc_alloc\":\"%s\","
                   "\"sbc_bitpool_min\":%u,\"sbc_bitpool_max\":%u,"
                   "\"uploading\":%s,\"upload_name\":\"%s\",\"upload_total\":%u,\"upload_received\":%u,"
+                  "\"spk_ready\":%s,\"spk_active\":%s,"
                   "\"usb_free_bytes\":%" PRIu64 ",\"usb_total_bytes\":%" PRIu64 ","
                   "\"song_count\":%d,\"lib_ver\":%" PRIu32 ","
                   "\"int_free\":%u,\"int_largest\":%u,\"int_min\":%u,\"psram_free\":%u,"
@@ -429,6 +431,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                   (unsigned)g_app_state.sbc_bitpool_min, (unsigned)g_app_state.sbc_bitpool_max,
                   g_app_state.uploading ? "true" : "false", safe_up,
                   (unsigned)g_app_state.upload_total, (unsigned)g_app_state.upload_received,
+                  spk_out_is_ready() ? "true" : "false",
+                  spk_out_is_active() ? "true" : "false",
                   (uint64_t)g_app_state.usb_free_bytes, (uint64_t)g_app_state.usb_total_bytes,
                   g_app_state.song_count, g_app_state.lib_ver,
                   int_free, int_largest, int_min, ps_free);

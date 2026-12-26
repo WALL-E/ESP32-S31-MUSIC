@@ -24,6 +24,7 @@
 #include "app_state.h"
 #include "bt_a2dp.h"
 #include "mp3_player.h"
+#include "spk_out.h"
 
 #define TAG "MP3_PLAYER"
 
@@ -68,6 +69,9 @@ static portMUX_TYPE s_ring_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_decoder_task;
 static QueueHandle_t s_cmd_queue;
 static SemaphoreHandle_t s_media_ack;   /* signalled once the decoder stopped touching /usb */
+/* Serialises PCM ring reads / output-format changes: the A2DP data callback
+   and the onboard speaker task are two possible consumers. */
+static SemaphoreHandle_t s_pcm_mutex;
 
 static bool open_song(int index);
 static void shuffle_rebuild(int count, int avoid_first);
@@ -91,7 +95,7 @@ static uint64_t s_flac_frames_decoded;
 static int s_current_index = -1;
 static int s_src_rate = 44100;     /* sample rate of the file being decoded */
 static int s_out_rate = 44100;     /* negotiated A2DP sample rate */
-static int s_out_channels = 2;     /* negotiated A2DP channel count */
+static int s_out_channels = 1;     /* stereo for A2DP, mono for onboard speaker */
 static bool s_eof;                 /* decoder reached EOF; drain ring before next song */
 static int16_t s_last_out[2];      /* last emitted frame, for underrun concealment */
 static uint32_t s_last_status_tick;
@@ -240,7 +244,7 @@ static void resampler_build_filter(int src_rate, int dst_rate)
 
 /* Primer for both paths: reset the resampler window from the frames currently
    buffered in the ring (tail .. tail+8). */
-static void resampler_reset(void)
+static void resampler_reset_unlocked(void)
 {
     if (s_src_rate != s_out_rate) {
         resampler_build_filter(s_src_rate, s_out_rate);
@@ -267,6 +271,17 @@ static void resampler_reset(void)
         }
         s_rs_win[center + i][0] = f[0];
         s_rs_win[center + i][1] = f[1];
+    }
+}
+
+static void resampler_reset(void)
+{
+    if (s_pcm_mutex) {
+        xSemaphoreTake(s_pcm_mutex, portMAX_DELAY);
+    }
+    resampler_reset_unlocked();
+    if (s_pcm_mutex) {
+        xSemaphoreGive(s_pcm_mutex);
     }
 }
 
@@ -735,7 +750,10 @@ static bool open_song_ex(int index, bool keep_stream)
     }
 
     s_last_status_tick = xTaskGetTickCount();
-    if (g_app_state.bt_connected) {
+    app_state_lock();
+    bool bt_conn = g_app_state.bt_connected;
+    app_state_unlock();
+    if (bt_conn) {
         bt_a2dp_media_start();
     }
     return true;
@@ -1037,6 +1055,7 @@ void mp3_player_init(void)
     }
     ring_reset();
 
+    s_pcm_mutex = xSemaphoreCreateMutex();
     s_cmd_queue = xQueueCreate(8, sizeof(player_cmd_t));
     s_media_ack = xSemaphoreCreateBinary();
     /* minimp3's mp3dec_decode_frame needs several KB of stack on top of the
@@ -1056,9 +1075,10 @@ void mp3_player_on_media_ready(void)
     bt_connected = g_app_state.bt_connected;
     st = g_app_state.player_state;
     app_state_unlock();
-    if (has_songs && bt_connected && st != PLAYER_PLAYING) {
-        ESP_LOGI(TAG, "USB library ready while BT connected, starting playback");
-        mp3_player_on_bt_connected();
+    if (has_songs && st != PLAYER_PLAYING) {
+        ESP_LOGI(TAG, "USB library ready, starting random playback (%s)",
+                 bt_connected ? "Bluetooth" : "onboard speaker");
+        enqueue_cmd(CMD_SHUFFLE_ALL, -1, NULL);
     }
 }
 
@@ -1091,18 +1111,28 @@ void mp3_player_refresh_library(void) { enqueue_cmd(CMD_LIBRARY_REFRESH, -1, NUL
 
 void mp3_player_on_bt_connected(void)
 {
-    /* Auto-start: shuffle the whole MP3 library and loop through it once
-       A2DP is connected */
     int count;
+    app_player_state_t st;
     app_state_lock();
     count = g_app_state.song_count;
+    st = g_app_state.player_state;
     app_state_unlock();
-    if (count > 0) {
-        ESP_LOGI(TAG, "BT connected, starting random playback of %d song(s)", count);
-        enqueue_cmd(CMD_SHUFFLE_ALL, -1, NULL);
-    } else {
+    if (count <= 0) {
         ESP_LOGW(TAG, "BT connected but no audio songs found");
+        return;
     }
+    if (st == PLAYER_PLAYING) {
+        /* Music is already playing through the onboard speaker: park that
+           output first, then switch the same song to the A2DP stream. */
+        ESP_LOGI(TAG, "BT connected while playing on onboard speaker, switching to A2DP");
+        spk_out_pause();
+        bt_a2dp_media_start();
+        return;
+    }
+    /* Auto-start: shuffle the whole MP3 library and loop through it once
+       A2DP is connected */
+    ESP_LOGI(TAG, "BT connected, starting random playback of %d song(s)", count);
+    enqueue_cmd(CMD_SHUFFLE_ALL, -1, NULL);
 }
 
 void mp3_player_on_bt_disconnected(void)
@@ -1110,20 +1140,38 @@ void mp3_player_on_bt_disconnected(void)
     app_state_lock();
     bool playing = (g_app_state.player_state == PLAYER_PLAYING);
     app_state_unlock();
-    if (playing) {
-        set_player_state(PLAYER_PAUSED);
-        ring_reset();
-        resampler_reset();
+    if (spk_out_is_ready()) {
+        /* Always return to the mono 44.1 kHz format of the onboard speaker,
+           even when paused (a later resume would otherwise keep stereo). */
+        mp3_player_set_output_format(44100, 1);
+        if (playing) {
+            /* Keep the song going and hand audio over to the onboard speaker;
+               the speaker task picks it up as soon as bt_connected is false. */
+            ESP_LOGI(TAG, "BT disconnected -> falling back to onboard speaker");
+        }
+        return;
     }
+    if (!playing) {
+        return;
+    }
+    set_player_state(PLAYER_PAUSED);
+    ring_reset();
+    resampler_reset();
 }
 
 void mp3_player_set_output_format(int sample_rate, int channels)
 {
+    if (s_pcm_mutex) {
+        xSemaphoreTake(s_pcm_mutex, portMAX_DELAY);
+    }
     if (sample_rate >= 8000 && sample_rate <= 96000) {
         s_out_rate = sample_rate;
     }
     s_out_channels = (channels == 1) ? 1 : 2;
-    resampler_reset();
+    resampler_reset_unlocked();
+    if (s_pcm_mutex) {
+        xSemaphoreGive(s_pcm_mutex);
+    }
 }
 
 static inline int16_t clamp_s16(int32_t v)
@@ -1147,7 +1195,7 @@ static inline int16_t decay_sample(int16_t v)
     return (int16_t)(v - v / 64);
 }
 
-int32_t mp3_player_read_pcm(uint8_t *data, int32_t len)
+static int32_t read_pcm_locked(uint8_t *data, int32_t len)
 {
     if (!data || len <= 0) {
         return 0;
@@ -1310,4 +1358,19 @@ int32_t mp3_player_read_pcm(uint8_t *data, int32_t len)
         xTaskNotifyGive(s_decoder_task);
     }
     return len;
+}
+
+int32_t mp3_player_read_pcm(uint8_t *data, int32_t len)
+{
+    if (!data || len <= 0) {
+        return 0;
+    }
+    if (s_pcm_mutex) {
+        xSemaphoreTake(s_pcm_mutex, portMAX_DELAY);
+    }
+    int32_t ret = read_pcm_locked(data, len);
+    if (s_pcm_mutex) {
+        xSemaphoreGive(s_pcm_mutex);
+    }
+    return ret;
 }

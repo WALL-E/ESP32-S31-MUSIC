@@ -9,6 +9,7 @@
 #include "wifi_portal.h"
 #include "usb_drive.h"
 #include "upload_server.h"
+#include "spk_out.h"
 
 static const char *TAG = "APP_MAIN";
 
@@ -25,6 +26,10 @@ void app_main(void)
 
     /* MP3 decoder + PCM ring buffer (songs are loaded from a USB drive) */
     mp3_player_init();
+
+    /* Onboard speaker fallback (ES8311 + NS4150B), used while no Bluetooth
+       speaker is connected */
+    spk_out_init();
 
     /* USB host: mounts an inserted flash drive at /usb and scans MP3 files */
     usb_drive_init();
