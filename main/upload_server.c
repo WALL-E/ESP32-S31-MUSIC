@@ -29,13 +29,18 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_http_server.h"
 #include "esp_vfs_fat.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
 
 #include "app_state.h"
 #include "mp3_player.h"
+#include "bt_a2dp.h"
 #include "usb_drive.h"
 #include "upload_server.h"
+#include "wifi_portal.h"
 
 #define TAG "UPLOAD"
 
@@ -44,7 +49,10 @@
 #define UPLOAD_CHUNK            8192
 #define UPLOAD_TMP_PATH         "/usb/.upload.tmp"
 #define UPLOAD_FREE_RESERVE     (1U * 1024U * 1024U)
-#define UPLOAD_THROTTLE_MS      15      /* per 8 KB chunk while playing (~530 KB/s) */
+#define UPLOAD_ETH_PLAY_KBPS    530     /* Ethernet, playing */
+#define UPLOAD_WIFI_PLAY_KBPS   160     /* Wi-Fi, playing: very conservative */
+#define UPLOAD_WIFI_IDLE_KBPS   800     /* Wi-Fi, idle, still gentle on coex */
+#define UPLOAD_IDLE_TIMEOUT_MS  15000   /* abort when no byte arrives for this long */
 #define UPLOAD_MAX_NAME         120     /* bytes, leaving room for " (999)" + NUL */
 #define UPLOAD_NAME_MAX_TRIES   999
 #define UPLOAD_PROBE_DELAY_MS   3000
@@ -102,8 +110,13 @@ static esp_err_t send_err(httpd_req_t *req, const char *status, const char *msg)
     return send_json_status(req, status, buf);
 }
 
+static bool upload_from_wifi(httpd_req_t *req);
+
 static esp_err_t options_handler(httpd_req_t *req)
 {
+    if (upload_from_wifi(req)) {
+        bt_a2dp_wifi_activity();
+    }
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "PUT, POST, OPTIONS");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
@@ -295,9 +308,49 @@ static bool upload_should_throttle(void)
     return playing;
 }
 
+/* True when the HTTP client is connected through the Wi-Fi SoftAP subnet
+   rather than Ethernet. Wi-Fi shares the 2.4 GHz radio with classic BT, so
+   uploads coming through the AP are throttled more conservatively. */
+static bool upload_from_wifi(httpd_req_t *req)
+{
+    return wifi_portal_fd_is_client(httpd_req_to_sockfd(req));
+}
+
+/* Pacing after each received chunk, based on its actual size: httpd_req_recv()
+   may return far less than 8 KB per call, so a fixed per-call delay would make
+   the real rate depend on TCP segmentation. Returns milliseconds to sleep and
+   carries the fractional remainder in *acc_us. */
+static int upload_pace_delay_ms(bool wifi, bool playing, size_t n, uint32_t *acc_us)
+{
+    uint32_t kbps;
+    if (wifi) {
+        kbps = playing ? UPLOAD_WIFI_PLAY_KBPS : UPLOAD_WIFI_IDLE_KBPS;
+    } else {
+        kbps = playing ? UPLOAD_ETH_PLAY_KBPS : 0;
+    }
+    if (kbps == 0) {
+        *acc_us = 0;
+        return 0;
+    }
+    uint64_t need_us = (uint64_t)n * 1000000ULL / ((uint64_t)kbps * 1024ULL);
+    uint64_t total = (uint64_t)*acc_us + need_us;
+    int delay_ms = (int)(total / 1000ULL);
+    *acc_us = (uint32_t)(total % 1000ULL);
+    return delay_ms;
+}
+
+static uint32_t upload_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
 /* ---------- upload handler ---------- */
 static esp_err_t upload_process(httpd_req_t *req)
 {
+    bool from_wifi = upload_from_wifi(req);
+    if (from_wifi) {
+        bt_a2dp_wifi_activity();
+    }
     if (!usb_drive_is_mounted()) {
         return send_err(req, "503 Service Unavailable", "U 盘未挂载");
     }
@@ -376,11 +429,18 @@ static esp_err_t upload_process(httpd_req_t *req)
     g_app_state.upload_received = 0;
     app_state_unlock();
 
+    ESP_LOGI(TAG, "Upload start: '%s' %u bytes via %s", name,
+             (unsigned)req->content_len, from_wifi ? "Wi-Fi" : "Ethernet");
+
+    uint32_t start_ms = upload_now_ms();
+    uint32_t last_rx_ms = start_ms;
+    uint32_t pace_acc_us = 0;
     size_t remaining = req->content_len;
     uint32_t received = 0;
     bool aborted = false;
     bool io_err = false;
     bool net_err = false;
+    bool timed_out = false;
 
     while (remaining > 0) {
         if (s_abort) {
@@ -388,17 +448,44 @@ static esp_err_t upload_process(httpd_req_t *req)
             break;
         }
         size_t want = remaining < UPLOAD_CHUNK ? remaining : UPLOAD_CHUNK;
+        uint32_t t0 = upload_now_ms();
         int r = httpd_req_recv(req, (char *)s_buf, want);
+        uint32_t t1 = upload_now_ms();
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;   /* slow client: keep waiting */
+            /* No byte arrived within recv_wait_timeout. Keep the Wi-Fi portal
+               yield alive (a pending upload counts as client activity), and give
+               up if the peer has been silent for too long (half-open TCP after a
+               Wi-Fi client vanished would otherwise hold this handler forever). */
+            if (from_wifi) {
+                bt_a2dp_wifi_activity();
+            }
+            if ((uint32_t)(t1 - last_rx_ms) >= UPLOAD_IDLE_TIMEOUT_MS) {
+                timed_out = true;
+                net_err = true;
+                ESP_LOGW(TAG, "Upload stalled: %u/%u bytes, no data for %u ms",
+                         (unsigned)received, (unsigned)req->content_len,
+                         (unsigned)(t1 - last_rx_ms));
+                break;
+            }
+            continue;
         }
         if (r <= 0) {
             net_err = true;
+            ESP_LOGW(TAG, "Upload recv stopped at %u/%u bytes: ret=%d errno=%d",
+                     (unsigned)received, (unsigned)req->content_len, r, errno);
             break;
+        }
+        last_rx_ms = t1;
+        if ((uint32_t)(t1 - t0) >= 1000) {
+            ESP_LOGW(TAG, "Upload slow chunk: %d bytes in %u ms (%u/%u)",
+                     r, (unsigned)(t1 - t0), (unsigned)received, (unsigned)req->content_len);
         }
         size_t wr = fwrite(s_buf, 1, (size_t)r, fp);
         if (wr != (size_t)r) {
             io_err = true;
+            ESP_LOGW(TAG, "Upload write failed at %u/%u bytes: wrote %u of %d (errno %d)",
+                     (unsigned)received, (unsigned)req->content_len,
+                     (unsigned)wr, r, errno);
             break;
         }
         received += (uint32_t)r;
@@ -406,17 +493,31 @@ static esp_err_t upload_process(httpd_req_t *req)
         app_state_lock();
         g_app_state.upload_received = received;
         app_state_unlock();
-        if (upload_should_throttle()) {
-            vTaskDelay(pdMS_TO_TICKS(UPLOAD_THROTTLE_MS));
+        if (from_wifi) {
+            bt_a2dp_wifi_activity();
+        }
+        int delay_ms = upload_pace_delay_ms(from_wifi, upload_should_throttle(),
+                                            (size_t)r, &pace_acc_us);
+        if (delay_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(delay_ms));
         }
     }
 
+    uint32_t elapsed_ms = upload_now_ms() - start_ms;
+    uint32_t close_t0 = upload_now_ms();
     bool close_ok = (fclose(fp) == 0);
+    uint32_t close_ms = upload_now_ms() - close_t0;
+    if (!close_ok || close_ms >= 500) {
+        ESP_LOGW(TAG, "Upload close took %u ms (ok=%d, errno=%d)",
+                 (unsigned)close_ms, close_ok ? 1 : 0, errno);
+    }
     fp = NULL;
 
     if (aborted) {
         remove(UPLOAD_TMP_PATH);
         clear_upload_state();
+        ESP_LOGW(TAG, "Upload aborted (drive removed) at %u/%u bytes, %u ms",
+                 (unsigned)received, (unsigned)req->content_len, (unsigned)elapsed_ms);
         return send_err(req, "503 Service Unavailable", "上传被中断（U 盘已移除）");
     }
     if (io_err || !close_ok) {
@@ -427,7 +528,11 @@ static esp_err_t upload_process(httpd_req_t *req)
     if (net_err) {
         remove(UPLOAD_TMP_PATH);
         clear_upload_state();
-        return send_err(req, "400 Bad Request", "连接中断，文件未传完");
+        ESP_LOGW(TAG, "Upload %s at %u/%u bytes after %u ms",
+                 timed_out ? "timed out" : "lost connection",
+                 (unsigned)received, (unsigned)req->content_len, (unsigned)elapsed_ms);
+        return send_err(req, timed_out ? "408 Request Timeout" : "400 Bad Request",
+                        timed_out ? "上传超时，连接已中断" : "连接中断，文件未传完");
     }
 
     /* ---- validate and commit ---- */
@@ -461,8 +566,10 @@ static esp_err_t upload_process(httpd_req_t *req)
     clear_upload_state();
     mp3_player_refresh_library();
 
-    ESP_LOGI(TAG, "Uploaded '%s' (%u bytes), free ~%llu MB", final_name,
-             (unsigned)req->content_len, (unsigned long long)(new_free >> 20));
+    ESP_LOGI(TAG, "Uploaded '%s' (%u bytes, %s, %u ms), free ~%llu MB", final_name,
+             (unsigned)req->content_len, from_wifi ? "Wi-Fi" : "Ethernet",
+             (unsigned)elapsed_ms,
+             (unsigned long long)(new_free >> 20));
 
     char resp[APP_PATH_MAX + 128];
     snprintf(resp, sizeof(resp),

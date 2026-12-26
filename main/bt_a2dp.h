@@ -16,6 +16,13 @@ void bt_a2dp_set_volume(uint8_t volume);
 void bt_a2dp_media_start(void);
 void bt_a2dp_media_suspend(void);
 
+/* Wi-Fi portal coexistence yield: call when a SoftAP client associates or
+   exchanges traffic (DNS, HTTP, upload). While at least one SoftAP client is
+   associated (plus a short grace period) the A2DP media stream is suspended
+   (the ACL link stays up) so the shared 2.4 GHz radio serves Wi-Fi; playback
+   resumes automatically after the last client disconnects. */
+void bt_a2dp_wifi_activity(void);
+
 #define BT_PAIRED_MAX   8
 
 typedef struct {

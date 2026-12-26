@@ -46,6 +46,8 @@ typedef struct {
 } bt_work_msg_t;
 
 static QueueHandle_t s_work_queue;
+static void wifi_yield_suspend(uint16_t event, void *param);
+static void wifi_yield_tick(void);
 
 static bool bt_work_dispatch(bt_work_cb_t cb, uint16_t event, void *param, size_t param_len)
 {
@@ -74,11 +76,15 @@ static void bt_work_task(void *arg)
     (void)arg;
     bt_work_msg_t msg;
     for (;;) {
-        if (xQueueReceive(s_work_queue, &msg, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(s_work_queue, &msg, pdMS_TO_TICKS(200)) == pdTRUE) {
             if (msg.cb) {
                 msg.cb(msg.event, msg.param);
             }
             free(msg.param);
+        } else {
+            /* No BT work for a while: check whether a Wi-Fi portal yield can
+               end and the A2DP stream should be resumed. */
+            wifi_yield_tick();
         }
     }
 }
@@ -170,6 +176,22 @@ static int s_media_state = MEDIA_IDLE;
 static bool s_want_media_start;
 static int s_out_rate = 44100;
 static int s_out_channels = 2;
+
+/* ---------- Wi-Fi portal coexistence yield ----------
+ * A2DP streaming keeps the classic-BT baseband busy enough that, with this
+ * chip's coexistence arbitration, a SoftAP on the same 2.4 GHz radio sees
+ * heavy packet loss (measured 60-90% ping loss while media is streaming,
+ * 0% loss when the stream is suspended). esp_coex_preference_set() is a
+ * no-op stub on esp32s31 and clearing the A2DP coex status bits / tuning the
+ * coex scheme did not help either. So instead: while any SoftAP client is
+ * associated (plus a short grace period after it leaves), suspend A2DP media
+ * with AVDTP SUSPEND and resume it automatically once the client is gone.
+ * The Bluetooth ACL link, pairing and speaker stay connected the whole time;
+ * only the audio stream is paused while the hotspot is in use. */
+#define WIFI_PORTAL_IDLE_MS  1000
+static portMUX_TYPE s_wifi_yield_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t s_wifi_active_ms;
+static volatile bool s_wifi_yield;
 
 /* ---------- Helpers ---------- */
 static void bda_to_str(const esp_bd_addr_t bda, char *out, size_t size)
@@ -576,6 +598,14 @@ static void start_media_internal(uint16_t event, void *param)
     if (!connected) {
         return;
     }
+    portENTER_CRITICAL(&s_wifi_yield_mux);
+    bool wifi_busy = s_wifi_yield;
+    portEXIT_CRITICAL(&s_wifi_yield_mux);
+    if (wifi_busy) {
+        /* A portal client is using the radio; wifi_yield_tick() will start
+           the stream once the portal goes idle. */
+        return;
+    }
     s_want_media_start = true;
     if (s_media_state == MEDIA_IDLE) {
         esp_err_t ret = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
@@ -623,6 +653,24 @@ static void a2d_media_ctrl_ack_handler(uint16_t event, void *param)
             g_app_state.media_started = true;
             app_state_unlock();
             ESP_LOGI(TAG, "A2DP stream started");
+            portENTER_CRITICAL(&s_wifi_yield_mux);
+            bool wifi_busy = s_wifi_yield;
+            portEXIT_CRITICAL(&s_wifi_yield_mux);
+            if (!s_want_media_start || wifi_busy) {
+                /* A Wi-Fi portal client became active while START was in
+                   flight: suspend again right away. */
+                s_want_media_start = false;
+                esp_err_t ret = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+                ESP_LOGI(TAG, "Wi-Fi portal busy -> re-suspend A2DP (%s)", esp_err_to_name(ret));
+                if (ret == ESP_OK) {
+                    s_media_state = MEDIA_STOPPING;
+                } else {
+                    s_media_state = MEDIA_IDLE;
+                    app_state_lock();
+                    g_app_state.media_started = false;
+                    app_state_unlock();
+                }
+            }
         } else {
             s_media_state = MEDIA_IDLE;
         }
@@ -635,6 +683,73 @@ static void a2d_media_ctrl_ack_handler(uint16_t event, void *param)
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
             s_media_state = MEDIA_CHECKING;
         }
+    }
+}
+
+/* ---------- Wi-Fi portal coexistence yield (runs on bt_work_task) ---------- */
+static void wifi_yield_suspend(uint16_t event, void *param)
+{
+    (void)event;
+    (void)param;
+    portENTER_CRITICAL(&s_wifi_yield_mux);
+    bool yielded = s_wifi_yield;
+    portEXIT_CRITICAL(&s_wifi_yield_mux);
+    if (!yielded) {
+        return;
+    }
+    s_want_media_start = false;
+    if (s_media_state == MEDIA_STARTED) {
+        esp_err_t ret = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+        ESP_LOGI(TAG, "Wi-Fi portal busy -> suspend A2DP (%s)", esp_err_to_name(ret));
+        if (ret == ESP_OK) {
+            s_media_state = MEDIA_STOPPING;
+        }
+    }
+    /* MEDIA_CHECKING / MEDIA_STARTING / MEDIA_STOPPING: clearing
+       s_want_media_start makes the ack handlers stop or re-suspend. */
+}
+
+static void wifi_yield_tick(void)
+{
+    portENTER_CRITICAL(&s_wifi_yield_mux);
+    bool yielded = s_wifi_yield;
+    portEXIT_CRITICAL(&s_wifi_yield_mux);
+    app_state_lock();
+    bool connected = g_app_state.bt_connected;
+    bool playing = (g_app_state.player_state == PLAYER_PLAYING);
+    int clients = g_app_state.wifi_clients;
+    app_state_unlock();
+
+    if (clients > 0) {
+        /* Keep the radio with Wi-Fi for as long as a SoftAP client is
+           associated (phones/PCs keep probing the captive portal). The
+           fallback also catches a client that joined before the BT task was
+           up and whose activity callback could not be queued. */
+        if (!yielded && connected) {
+            portENTER_CRITICAL(&s_wifi_yield_mux);
+            s_wifi_yield = true;
+            s_wifi_active_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            portEXIT_CRITICAL(&s_wifi_yield_mux);
+            wifi_yield_suspend(0, NULL);
+        }
+        return;
+    }
+    if (!yielded) {
+        return;
+    }
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_wifi_yield_mux);
+    bool idle = ((uint32_t)(now - s_wifi_active_ms) >= WIFI_PORTAL_IDLE_MS);
+    if (idle) {
+        s_wifi_yield = false;
+    }
+    portEXIT_CRITICAL(&s_wifi_yield_mux);
+    if (!idle) {
+        return;
+    }
+    if (connected && playing) {
+        ESP_LOGI(TAG, "Wi-Fi portal idle -> resume A2DP");
+        start_media_internal(0, NULL);
     }
 }
 
@@ -860,6 +975,9 @@ static void hdl_a2d_evt(uint16_t event, void *param)
             s_pending_connect = false;
             s_media_state = MEDIA_IDLE;
             s_want_media_start = false;
+            portENTER_CRITICAL(&s_wifi_yield_mux);
+            s_wifi_yield = false;
+            portEXIT_CRITICAL(&s_wifi_yield_mux);
             s_avrc_connected = false;
             bool failed_attempt;
             app_state_lock();
@@ -1376,6 +1494,25 @@ void bt_a2dp_media_start(void)
 void bt_a2dp_media_suspend(void)
 {
     bt_work_dispatch(suspend_media_internal, 0, NULL, 0);
+}
+
+void bt_a2dp_wifi_activity(void)
+{
+    if (!s_work_queue) {
+        return;
+    }
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    bool need_dispatch = false;
+    portENTER_CRITICAL(&s_wifi_yield_mux);
+    s_wifi_active_ms = now;
+    if (!s_wifi_yield) {
+        s_wifi_yield = true;
+        need_dispatch = true;
+    }
+    portEXIT_CRITICAL(&s_wifi_yield_mux);
+    if (need_dispatch) {
+        bt_work_dispatch(wifi_yield_suspend, 0, NULL, 0);
+    }
 }
 
 void bt_a2dp_get_pcm_format(int *sample_rate, int *channels)

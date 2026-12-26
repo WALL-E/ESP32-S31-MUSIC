@@ -23,7 +23,7 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
 CONFIG_HTTPD_MAX_URI_LEN=1024
 
 # Enough sockets for captive portal probes + polling
-CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_MAX_SOCKETS=20
 
 # Wi-Fi/BT coexistence: BT on core 0, Wi-Fi on core 1
 CONFIG_ESP_COEX_ENABLED=y
@@ -40,3 +40,8 @@ CONFIG_ETH_EMAC_RGMII_TX_CLK_SRC_APLL=y
 # USB flash drive (MP3 source): FatFS long names in UTF-8 for Chinese filenames
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_API_ENCODING_UTF_8=y
+
+# USB-DWC DMA can access PSRAM on ESP32-S31. Keep USB transfer buffers out of
+# the scarce internal RAM so Wi-Fi + BT A2DP + USB MSC can coexist without
+# failing allocations inside the MSC driver (which would leak a dangling xfer).
+CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM=y

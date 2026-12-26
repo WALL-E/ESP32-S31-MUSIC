@@ -48,6 +48,11 @@ typedef struct {
     char eth_ip[16];
     bool eth_link_up;
 
+    /* Wi-Fi open SoftAP + captive portal */
+    bool wifi_ap_active;
+    char wifi_ip[16];
+    int wifi_clients;
+
     /* USB flash drive (MP3 source) */
     bool usb_mounted;
 

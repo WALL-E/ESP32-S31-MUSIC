@@ -20,11 +20,14 @@
 #include "esp_eth.h"
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
+#include "esp_wifi.h"
 #include "lwip/inet.h"
+#include "lwip/sockets.h"
 
 #include "app_state.h"
 #include "bt_a2dp.h"
 #include "mp3_player.h"
+#include "wifi_portal.h"
 #include "eth_portal.h"
 
 #define TAG "PORTAL"
@@ -314,9 +317,21 @@ static esp_err_t send_ok(httpd_req_t *req)
     return send_json(req, "{\"ok\":true}");
 }
 
+/* Requests from SoftAP clients (192.168.5.0/24) tell the Bluetooth side to
+   yield the shared 2.4 GHz radio for a moment so the Wi-Fi portal stays fast;
+   A2DP media resumes automatically after a few idle seconds. Ethernet
+   requests (192.168.4.0/24) never trigger this. */
+static void portal_note_wifi_activity(httpd_req_t *req)
+{
+    if (wifi_portal_fd_is_client(httpd_req_to_sockfd(req))) {
+        bt_a2dp_wifi_activity();
+    }
+}
+
 /* ---------- HTTP handlers ---------- */
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -325,6 +340,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
 
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     /* Worst case size: every escaped name can be twice as long as its raw
        form, plus a fixed amount of JSON syntax per entry. The song library is
        no longer embedded here; it is fetched separately via /api/songs. */
@@ -369,8 +385,14 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     char safe_up[APP_NAME_MAX * 2];
     json_escape(g_app_state.upload_name, safe_up, sizeof(safe_up));
 
+    unsigned int_free = (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    unsigned int_largest = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    unsigned int_min = (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    unsigned ps_free = (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
     n += snprintf(buf + pos, cap - pos,
                   "{\"ip\":\"%s\",\"eth_link\":%s,\"usb_mounted\":%s,"
+                  "\"wifi_ap_active\":%s,\"wifi_ip\":\"%s\",\"wifi_clients\":%d,"
                   "\"default_addr\":\"%s\",\"default_name\":\"%s\","
                   "\"bt_state\":%d,\"bt_state_text\":\"%s\",\"bt_connected\":%s,"
                   "\"media_started\":%s,\"peer_name\":\"%s\",\"peer_addr\":\"%s\","
@@ -384,9 +406,12 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                   "\"uploading\":%s,\"upload_name\":\"%s\",\"upload_total\":%u,\"upload_received\":%u,"
                   "\"usb_free_bytes\":%" PRIu64 ",\"usb_total_bytes\":%" PRIu64 ","
                   "\"song_count\":%d,\"lib_ver\":%" PRIu32 ","
+                  "\"int_free\":%u,\"int_largest\":%u,\"int_min\":%u,\"psram_free\":%u,"
                   "\"devices\":[",
                   g_app_state.eth_ip, g_app_state.eth_link_up ? "true" : "false",
                   g_app_state.usb_mounted ? "true" : "false",
+                  g_app_state.wifi_ap_active ? "true" : "false",
+                  g_app_state.wifi_ip, g_app_state.wifi_clients,
                   def_addr, safe_def_name,
                   g_app_state.bt_state, bt_text[bt_idx],
                   g_app_state.bt_connected ? "true" : "false",
@@ -405,7 +430,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                   g_app_state.uploading ? "true" : "false", safe_up,
                   (unsigned)g_app_state.upload_total, (unsigned)g_app_state.upload_received,
                   (uint64_t)g_app_state.usb_free_bytes, (uint64_t)g_app_state.usb_total_bytes,
-                  g_app_state.song_count, g_app_state.lib_ver);
+                  g_app_state.song_count, g_app_state.lib_ver,
+                  int_free, int_largest, int_min, ps_free);
     if (n < 0 || (size_t)n >= cap - pos) {
         app_state_unlock();
         free(buf);
@@ -462,12 +488,14 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
 static esp_err_t scan_post_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     bt_a2dp_start_discovery();
     return send_ok(req);
 }
 
 static esp_err_t connect_post_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     char body[512];
     if (read_post_body(req, body, sizeof(body)) != ESP_OK) {
         return send_json(req, "{\"ok\":false,\"error\":\"请求过大\"}");
@@ -484,12 +512,14 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
 
 static esp_err_t disconnect_post_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     bt_a2dp_disconnect();
     return send_ok(req);
 }
 
 static esp_err_t simple_cmd_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     const char *uri = req->uri;
     if (strcmp(uri, "/api/rescan") == 0) {
         /* In-place refresh on the decoder task: keeps the current song playing */
@@ -500,6 +530,7 @@ static esp_err_t simple_cmd_handler(httpd_req_t *req)
 
 static esp_err_t default_device_post_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     char body[512];
     if (read_post_body(req, body, sizeof(body)) != ESP_OK) {
         return send_json(req, "{\"ok\":false,\"error\":\"请求过大\"}");
@@ -516,6 +547,7 @@ static esp_err_t default_device_post_handler(httpd_req_t *req)
 
 static esp_err_t volume_post_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     char body[128];
     if (read_post_body(req, body, sizeof(body)) != ESP_OK) {
         return send_json(req, "{\"ok\":false}");
@@ -590,6 +622,7 @@ static bool str_contains_ci(const char *hay, const char *needle)
    library version is included so the page can detect a rescan/upload. */
 static esp_err_t songs_get_handler(httpd_req_t *req)
 {
+    portal_note_wifi_activity(req);
     int offset = 0;
     int limit = SONGS_PAGE_DEFAULT;
     char query[SONG_QUERY_MAX] = {0};
@@ -682,6 +715,39 @@ static esp_err_t songs_get_handler(httpd_req_t *req)
     return ret;
 }
 
+/* Captive-portal catch-all: any unknown GET (e.g. Android /generate_204,
+   iOS /hotspot-detect.html, Windows /connecttest.txt or a DNS-hijacked host)
+   is redirected to the portal on the local interface address. Exact routes
+   registered earlier (/, /api/...) keep priority. */
+static esp_err_t captive_redirect_handler(httpd_req_t *req)
+{
+    portal_note_wifi_activity(req);
+    char local_ip[16] = "192.168.5.1";
+    int fd = httpd_req_to_sockfd(req);
+    struct sockaddr_in sa;
+    socklen_t sa_len = sizeof(sa);
+    if (fd >= 0 && getsockname(fd, (struct sockaddr *)&sa, &sa_len) == 0 &&
+        sa.sin_family == AF_INET) {
+        snprintf(local_ip, sizeof(local_ip), "%s", inet_ntoa(sa.sin_addr));
+    }
+
+    char loc[32];
+    snprintf(loc, sizeof(loc), "http://%s/", local_ip);
+    char body[256];
+    snprintf(body, sizeof(body),
+             "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+             "<meta http-equiv=\"refresh\" content=\"0;url=%s\"></head>"
+             "<body>Redirecting to <a href=\"%s\">%s</a></body></html>",
+             loc, loc, loc);
+
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", loc);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+}
+
 #define REGISTER_HANDLER(uri_str, method_val, handler_fn) do { \
     httpd_uri_t u = { .uri = (uri_str), .method = (method_val), .handler = (handler_fn) }; \
     httpd_register_uri_handler(server, &u); \
@@ -691,7 +757,7 @@ static void start_http_server(void)
 {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 12;
     config.max_open_sockets = 10;
     config.lru_purge_enable = true;
     config.stack_size = 8192;
@@ -699,6 +765,7 @@ static void start_http_server(void)
     config.core_id = 1;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 10;
+    config.uri_match_fn = httpd_uri_match_wildcard;
 
     if (httpd_start(&server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start HTTP server");
@@ -716,6 +783,8 @@ static void start_http_server(void)
     REGISTER_HANDLER("/api/default_device", HTTP_POST, default_device_post_handler);
     REGISTER_HANDLER("/api/rescan", HTTP_POST, simple_cmd_handler);
     REGISTER_HANDLER("/api/volume", HTTP_POST, volume_post_handler);
+    /* Catch-all must be registered last so exact handlers above win */
+    REGISTER_HANDLER("/*", HTTP_GET, captive_redirect_handler);
 
     ESP_LOGI(TAG, "HTTP portal started on %s:80", ETH_LOCAL_IP_STR);
 }

@@ -124,13 +124,14 @@
   </div>
   <div class="chips">
     <span class="chip">以太网 <b id="eth">未连接</b></span>
+    <span class="chip">Wi-Fi 热点 <b id="wifi">未开启</b></span>
     <span class="chip">U盘 <b id="usb">未挂载</b></span>
     <span class="chip">地址 <b id="ip">192.168.4.1</b></span>
   </div>
 </header>
 
 <main>
-  <div class="hint">已通过网线连接开发板。连接蓝牙音响后将<b>自动随机循环播放全部 MP3 / FLAC</b>；可在「已配对设备」中把某个音响<b>设为默认设备</b>，设备每次启动后都会<b>每 5 秒自动尝试连接</b>它。若无法打开本页，请将电脑以太网口设为 <b>192.168.4.100</b>（掩码 255.255.255.0），再访问 <b>http://192.168.4.1</b>。</div>
+  <div class="hint" id="conn-hint">已通过网线连接开发板。连接蓝牙音响后将<b>自动随机循环播放全部 MP3 / FLAC</b>；可在「已配对设备」中把某个音响<b>设为默认设备</b>，设备每次启动后都会<b>每 5 秒自动尝试连接</b>它。若无法打开本页，请将电脑以太网口设为 <b>192.168.4.100</b>（掩码 255.255.255.0），再访问 <b>http://192.168.4.1</b>；也可连接开发板的开放 Wi-Fi 热点，门户地址为 <b>http://192.168.5.1</b>。</div>
 
   <section class="card">
     <div class="card-head">
@@ -200,7 +201,7 @@
     <div class="up-drop" id="up-drop">
       <input type="file" id="up-input" accept=".mp3,.flac,audio/mpeg,audio/flac" multiple style="display:none">
       <button class="btn" id="btn-pick">选择音乐文件（MP3 / FLAC）</button>
-      <div class="up-tip">也可以把文件拖到这里 · 单文件最大 200 MB · 重名自动加序号不覆盖 · 播放中自动限速以防断音</div>
+      <div class="up-tip">也可以把文件拖到这里 · 单文件最大 200 MB · 重名自动加序号不覆盖 · 播放中或通过 Wi-Fi 热点上传时自动降速以防断音</div>
     </div>
     <div class="list" id="up-list"></div>
   </section>
@@ -776,8 +777,10 @@ $('up-input').onchange = e => {
 
 function render(s){
   $('eth').textContent = s.eth_link ? '已连接' : '未连接';
+  $('wifi').textContent = s.wifi_ap_active ? '已开启' : '未开启';
   $('usb').textContent = s.usb_mounted ? '已挂载' : '未挂载';
-  $('ip').textContent = s.ip;
+  const hostIsIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname);
+  $('ip').textContent = hostIsIp ? location.hostname : s.ip;
   updateUploadHeader(s);
 
   const btTag = $('bt-state');
@@ -840,6 +843,15 @@ $('btn-scan').onclick = () => {
 };
 $('btn-disconnect').onclick = async () => { await api('/api/disconnect'); refresh(); };
 
+// Show connection guidance matching the interface this page was opened on.
+function initConnHint(){
+  const onWifi = location.hostname === '192.168.5.1';
+  $('conn-hint').innerHTML = onWifi
+    ? '已通过 <b>Wi-Fi 热点</b>连接开发板（开放热点，连接后自动弹出本页）。连接蓝牙音响后将<b>自动随机循环播放全部 MP3 / FLAC</b>；可在「已配对设备」中把某个音响<b>设为默认设备</b>，设备每次启动后都会<b>每 5 秒自动尝试连接</b>它。也可通过网线访问 <b>http://192.168.4.1</b>。'
+    : '已通过网线连接开发板。连接蓝牙音响后将<b>自动随机循环播放全部 MP3 / FLAC</b>；可在「已配对设备」中把某个音响<b>设为默认设备</b>，设备每次启动后都会<b>每 5 秒自动尝试连接</b>它。若无法打开本页，请将电脑以太网口设为 <b>192.168.4.100</b>（掩码 255.255.255.0），再访问 <b>http://192.168.4.1</b>；也可连接开发板的开放 Wi-Fi 热点，门户地址为 <b>http://192.168.5.1</b>。';
+}
+
+initConnHint();
 refresh();
 setInterval(refresh, 1500);
 </script>

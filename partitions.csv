@@ -1,6 +1,7 @@
 ﻿# ESP32-S31-Function-CoreBoard-1 (16 MB Flash)
-# Partition table: app @ 0x10000, 0x1D0000 (MP3 songs live on a USB drive, not in flash)
+# Partition table: app @ 0x10000, 0x400000 (MP3/FLAC live on a USB drive, not in flash;
+# 0x400000 leaves room for the Wi-Fi SoftAP + captive portal stack in the app image)
 # Note: bootloader @ 0x2000, partition table @ 0x8000
 nvs,      data, nvs,     0x9000,  0x6000,
 phy_init, data, phy,     0xF000,  0x1000,
-factory,  app,  factory, 0x10000, 0x1D0000,
+factory,  app,  factory, 0x10000, 0x400000,

@@ -16,6 +16,9 @@ void app_state_init(void)
     g_app_state.volume = 100;
     strcpy(g_app_state.eth_ip, "192.168.4.1");
     g_app_state.eth_link_up = false;
+    g_app_state.wifi_ap_active = false;
+    strcpy(g_app_state.wifi_ip, "192.168.5.1");
+    g_app_state.wifi_clients = 0;
 }
 
 void app_state_set_bt_error(const char *fmt, ...)

@@ -1,11 +1,11 @@
 # ESP32-S31 蓝牙音响固件（ESP32-S31-HARMAN）
 
-基于 **ESP32-S31 Function-CoreBoard-1** 的经典蓝牙蓝牙音响播放器固件：开发板通过 **RJ45 以太网** 与电脑直连并提供网页门户，扫描/连接蓝牙音响（A2DP Source），从 **U 盘根目录** 随机循环播放 **MP3 / FLAC** 音乐，并支持在网页中直接上传音乐文件到 U 盘。
+基于 **ESP32-S31 Function-CoreBoard-1** 的经典蓝牙蓝牙音响播放器固件：开发板通过 **RJ45 以太网**（`192.168.4.1`）与电脑直连，同时常开一个 **开放 Wi-Fi 热点 + 强制门户（Captive Portal）**（`ESP32-S31-Music`，`192.168.5.1`），扫描/连接蓝牙音响（A2DP Source），从 **U 盘根目录** 随机循环播放 **MP3 / FLAC** 音乐，并支持在网页中直接上传音乐文件到 U 盘。
 
 - 目标芯片：`esp32s31`（16 MB Flash + 16 MB PSRAM）
 - 开发框架：ESP-IDF **v6.1.1**
 - 蓝牙角色：Classic Bluetooth A2DP **Source** + AVRCP **Controller**
-- 网络：以太网 + 静态 IP `192.168.4.1/24`（无 Wi-Fi 热点，无 DHCP）
+- 网络：以太网静态 IP `192.168.4.1/24` + 常开开放 Wi-Fi SoftAP `192.168.5.1/24`（DHCP + DNS 劫持强制门户）
 
 ---
 
@@ -57,17 +57,25 @@
 
 ### 网络与存储
 - 以太网（YT8531 RGMII PHY）+ 静态 IP `192.168.4.1/24`
+- **常开开放 Wi-Fi 热点**：SSID `ESP32-S31-Music`（无密码），信道 11 / 20 MHz，AP IP `192.168.5.1/24`，最多 4 个客户端；内置 DHCP 服务（`192.168.5.x`）与 UDP 53 **DNS 劫持**（所有域名解析到 `192.168.5.1`），80 端口通配符兜底重定向到 `http://192.168.5.1/`，并设置 DHCP option 114（Captive Portal URI），手机/电脑连接热点后自动弹出控制页面
+- 热点与蓝牙状态解耦：蓝牙连接/断开不会启停或重配 Wi-Fi；热点 SSID / 密码固定，不在页面上展示或修改
+- **蓝牙/Wi-Fi 共存策略**：esp32s31 的 2.4 GHz 射频由蓝牙与 Wi-Fi 共享，A2DP 持续发送音频时 Wi-Fi 热点会严重丢包。因此只要有 Wi-Fi 客户端处于关联状态（以及最后一个客户端离开后的约 1 秒宽限期），固件会自动暂停 A2DP 媒体流（`AVDTP SUSPEND`），把空口让给 Wi-Fi；**蓝牙 ACL 链路、配对关系和音响连接全程保持不断开**，所有 Wi-Fi 客户端离开约 1 秒后自动恢复播放（详见[已知限制](#已知限制)）
+- 以太网与 Wi-Fi 热点共用 80 端口门户与 8081 端口上传服务（两个网段均可访问）
 - 独立的 **8081 端口上传服务**，与 80 端口控制面隔离，上传大文件时页面状态轮询不阻塞
 - U 盘挂载：USB Host + Mass Storage（`espressif/usb_host_msc`），MBR + FAT32/FAT16，仅支持单盘
+- USB 主机驱动 DMA 缓冲放入 PSRAM（`CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM=y`），为 Wi-Fi + 蓝牙 + USB MSC 并发留出内部 RAM
 
 ### 网页上传音乐
-- 协议：`PUT/POST http://192.168.4.1:8081/upload?name=<URL 编码文件名>&size=<字节数>`，请求体为文件原始字节
+- 协议：`PUT/POST http://192.168.4.1:8081/upload?name=<URL 编码文件名>&size=<字节数>`（Wi-Fi 热点下为 `http://192.168.5.1:8081/upload?...`），请求体为文件原始字节
 - 单文件上限 **200 MB**；写入临时文件 `/usb/.upload.tmp`，校验通过后原子 `rename` 到目标文件名
 - 文件名清洗与长度限制（最长 120 字节），仅允许 `.mp3` / `.flac`
 - 重名自动加序号（`歌名 (1).mp3`、`歌名 (2).mp3`……），不覆盖已有文件
 - 文件头校验：MP3 需 `ID3` 或合法帧同步；FLAC 需 `fLaC` 魔数；不合格直接拒绝并删除临时文件
 - 空间预检：剩余空间需 ≥ 文件大小 + 1 MB 余量
-- 播放中限速：每 8 KB 延迟 15 ms（约 530 KB/s）；未播放时全速上传
+- 按实际收到的字节数精确限速：
+  - 以太网：播放中约 **530 KB/s**；未播放时全速上传
+  - **Wi-Fi 热点：播放中约 160 KB/s（更保守），未播放时约 800 KB/s**
+- 上传中断（客户端关闭、连接断开或超过 15 秒无新数据）会自动关闭临时文件并删除 `/usb/.upload.tmp`、清除 `uploading` 状态；客户端空闲超时返回 `408 Request Timeout`
 - 上传完成后通知播放器刷新曲库，**不打断当前播放**；新歌在当前曲目结束后进入随机序列
 
 ---
@@ -77,7 +85,7 @@
 | 项目 | 要求 |
 |---|---|
 | 开发板 | ESP32-S31 Function-CoreBoard-1（16 MB Flash、16 MB PSRAM） |
-| 网络 | 开发板 RJ45 网口与电脑网口直连（或经交换机同一链路），电脑网卡设为 `192.168.4.100/24` |
+| 网络 | 方式一：开发板 RJ45 网口与电脑网口直连（或经交换机同一链路），电脑网卡设为 `192.168.4.100/24`；方式二：手机/电脑连接开放热点 `ESP32-S31-Music`（自动获取 `192.168.5.x`） |
 | 存储 | U 盘：**MBR 分区表 + FAT32/FAT16**，可写（不支持 exFAT / NTFS / GPT） |
 | 音响 | 支持蓝牙 A2DP Sink 的蓝牙音箱/耳机（固件只使用 SBC 编码） |
 | 开发环境 | ESP-IDF v6.1.1（目标 `esp32s31`），Python 3，USB 数据线连接开发板串口（如 COM3） |
@@ -89,25 +97,31 @@
 ## 系统架构
 
 ```
-                  ┌────────────────────────────┐
-  电脑浏览器 ─────┤ RJ45 以太网 192.168.4.1/24  │
-  (静态 IP        │  · 80 端口: 网页 + REST API │
-   192.168.4.100) │  · 8081 端口: 文件上传服务  │
-                  └─────────────┬──────────────┘
-                                │ esp_netif + esp_http_server ×2
-                  ┌─────────────┴──────────────┐
-                  │          app_main          │
-                  │  app_state（全局状态+互斥锁）│
-                  └───┬──────────┬─────────┬───┘
-        ┌─────────────┘          │         └──────────────┐
-        ▼                        ▼                        ▼
-┌────────────────┐      ┌────────────────┐       ┌────────────────┐
-│  bt_a2dp.c     │      │  usb_drive.c   │       │ upload_server.c│
-│ A2DP Source    │      │ USB Host MSC   │       │ HTTP 8081 上传  │
-│ AVRCP CT       │      │ 挂载到 /usb    │       │ 临时文件+校验   │
-│ 扫描/配对/协商  │      │ 热插拔检测     │       │ 原子改名        │
-│ 默认设备自动重连│      └───────┬────────┘       └───────┬────────┘
-└───────┬────────┘              │ 挂载/拔出通知           │ 刷新曲库
+  电脑浏览器 / 手机 ───┬─ RJ45 以太网 192.168.4.1/24 ──┐
+  (以太网 192.168.4.100)│                              │
+                        │  Wi-Fi 热点 ESP32-S31-Music  │
+                        └─ 192.168.5.1/24（强制门户）─┤
+                                                       ▼
+                  ┌──────────────────────────────────────────┐
+                  │ esp_netif（以太网 + SoftAP）              │
+                  │  · 80 端口: 网页 + REST API（两网段共用）  │
+                  │  · 8081 端口: 文件上传服务（两网段共用）   │
+                  │  · UDP 53: DNS 劫持 → 192.168.5.1         │
+                  │  · DHCP Server（192.168.5.x）+ option 114 │
+                  └────────────────────┬─────────────────────┘
+                  ┌────────────────────┴──────────────┐
+                  │          app_main                  │
+                  │  app_state（全局状态+互斥锁）       │
+                  └───┬──────────┬─────────┬──────┬────┘
+        ┌─────────────┘          │         │      └──────────────┐
+        ▼                        ▼         ▼                     ▼
+┌────────────────┐      ┌────────────────┐ ┌────────────────┐ ┌─────────────────┐
+│  bt_a2dp.c     │      │  usb_drive.c   │ │ upload_server.c│ │ wifi_portal.c   │
+│ A2DP Source    │      │ USB Host MSC   │ │ HTTP 8081 上传  │ │ 常开 SoftAP     │
+│ AVRCP CT       │      │ 挂载到 /usb    │ │ 临时文件+校验   │ │ DNS 劫持/门户   │
+│ 扫描/配对/协商  │      │ 热插拔检测     │ │ 原子改名/限速   │ │ 客户端活动→暂停  │
+│ 默认设备自动重连│      └───────┬────────┘ └───────┬────────┘ │ A2DP 流(共存)   │
+└───────┬────────┘              │ 挂载/拔出通知           │      └─────────────────┘
         │ PCM 读取请求            ▼                        ▼
         │              ┌────────────────────────────────────┐
         └─────────────▶│           mp3_player.c             │
@@ -126,8 +140,9 @@
 | `mp3_decoder` | `mp3_player.c` | 24576 | 0 | 解码、随机播放、重采样、填充 PCM 环形缓冲；同时处理曲库刷新命令队列 |
 | `bt_app` | `bt_a2dp.c` | 4096 | - | 串行化蓝牙操作（扫描/连接/断开/音量） |
 | `bt_auto_conn` | `bt_a2dp.c` | 3072 | - | 每 5 秒检查并连接默认设备 |
-| HTTP 门户 | `eth_portal.c` | 8192 | 1 | 80 端口：网页与 REST API，最多 10 个连接，16 个 URI |
+| HTTP 门户 | `eth_portal.c` | 8192 | 1 | 80 端口：网页与 REST API，最多 10 个连接，12 个 URI |
 | HTTP 上传 | `upload_server.c` | 8192 | 1 | 8081 端口：仅 `/upload`，2 个连接 |
+| `dns_hijack` | `wifi_portal.c` | 4096 | 1 | UDP 53：DNS 劫持到 `192.168.5.1`（强制门户） |
 | `usb_lib` / `usb_app` | `usb_drive.c` | 4096 ×2 | 1 | USB Host 库任务与 MSC 热插拔事件任务 |
 | `upl_space` | `upload_server.c` | 3072 | - | 上传统计后异步探测 U 盘剩余空间 |
 
@@ -153,6 +168,7 @@ ESP32-S31-HARMAN/
     ├── app_state.h / .c        # 全局状态结构、互斥锁、JSON 转义等辅助
     ├── bt_a2dp.h / .c          # 经典蓝牙 A2DP Source + AVRCP CT、配对、默认设备、SBC 协商
     ├── eth_portal.h / .c       # 以太网 + 静态 IP + HTTP 门户 + REST API
+    ├── wifi_portal.h / .c      # 常开开放 SoftAP、DHCP、DNS 劫持、强制门户、客户端活动检测
     ├── mp3_player.h / .c       # 曲库扫描、随机播放、MP3/FLAC 解码、FIR 重采样、PCM 环形缓冲
     ├── usb_drive.h / .c        # USB Host MSC、挂载 /usb、文件系统诊断日志
     ├── upload_server.h / .c    # 8081 端口上传服务、校验、限速、空间探测
@@ -256,7 +272,16 @@ sudo ip addr add 192.168.4.100/24 dev eth0
 
 > 如果电脑开启了系统/浏览器代理，请把 `192.168.4.1` 和 `192.168.4.*` 加入**代理绕过列表**，否则网页能打开但 8081 端口上传可能被代理拦截。
 
-### 5. 首次使用流程
+### 5. 通过 Wi-Fi 热点访问（可选，无需网线）
+
+1. 用手机或电脑搜索开放 Wi-Fi：**`ESP32-S31-Music`**（无密码，信道 11 / 20 MHz）。
+2. 连接后由开发板 DHCP 自动分配 `192.168.5.x` 地址；等待系统自动弹出强制门户页面（DNS 劫持 + DHCP option 114）。
+3. 若没有自动弹出，请在浏览器访问 **`http://192.168.5.1`**（任意域名也会被劫持到该地址）。
+4. Wi-Fi 客户端在线期间 A2DP 音频流会自动暂停（蓝牙连接与已配对音响保持不断开），页面操作/曲库/上传仍可使用；**所有 Wi-Fi 客户端断开约 1 秒后自动恢复播放**。
+
+> 热点为常开配置，SSID / 信道 / IP 固定，页面不提供修改热点名称或密码的入口；热点不转发互联网、仅用于本地门户访问。
+
+### 6. 首次使用流程
 
 1. 将可写 U 盘（MBR + FAT32/FAT16，根目录放 `.mp3` / `.flac`）插入开发板，网页顶部显示「U盘 已挂载」。
 2. 给蓝牙音响上电并进入配对模式，在网页「蓝牙音响」卡片点 **扫描附近蓝牙设备**（约 12 秒，扫描期间蓝牙占用 2.4G 射频，网页会短暂等待响应）。
@@ -269,7 +294,7 @@ sudo ip addr add 192.168.4.100/24 dev eth0
 
 ## 网页门户使用说明
 
-访问 `http://192.168.4.1`（如浏览器缓存旧页面，按 **Ctrl+F5** 强制刷新）。
+访问 `http://192.168.4.1`（以太网，如浏览器缓存旧页面，按 **Ctrl+F5** 强制刷新），或连接 `ESP32-S31-Music` 热点后访问 `http://192.168.5.1`。两个地址提供完全相同的页面与接口。
 
 ### 顶部状态
 - 以太网：开发板以太网链路状态
@@ -300,6 +325,13 @@ sudo ip addr add 192.168.4.100/24 dev eth0
 - 卡片右上角显示 U 盘剩余空间（上传中会反映服务端实时接收进度，空闲时每 3 秒刷新一次）
 - 单文件最大 200 MB；同名文件不覆盖，自动命名为 `原名 (1).mp3` 等形式
 - 上传完成后曲库自动刷新；新歌在当前曲目播完后进入随机播放
+
+### Wi-Fi 热点与强制门户
+- 热点常开：SSID **`ESP32-S31-Music`**，开放（无密码），信道 11 / 20 MHz，最多 4 个客户端，网关/AP IP `192.168.5.1`
+- 客户端关联后由开发板 DHCP 分配 `192.168.5.x`；所有 DNS 查询均应答为 `192.168.5.1`，80 端口对未知路径返回 302 重定向到 `http://192.168.5.1/`，并通告 DHCP option 114（Captive Portal URI），手机/电脑通常会弹出登录门户页
+- 页面不提供查看或修改热点 SSID / 密码的入口（固定开放热点）
+- 共存提示：Wi-Fi 客户端关联期间 A2DP 媒体流自动暂停，蓝牙 ACL 连接、配对和音响保持不断开；最后一个客户端离开约 1 秒后自动恢复播放（见[已知限制](#已知限制)）
+- Wi-Fi 上传采用更保守限速（播放中约 160 KB/s，未播放约 800 KB/s）；以太网不受影响
 
 ### 底部播放栏
 - 当前曲名、播放状态（空闲/加载中/播放中/已暂停/已停止/错误）
@@ -368,8 +400,8 @@ Bluedroid A2DP Source（SBC 编码）── 蓝牙 ──▶ 蓝牙音响
 
 | 端口 | 用途 |
 |---|---|
-| `80` | 门户页面 + 控制面 REST API（`/api/*`） |
-| `8081` | 专用上传服务（`/upload`） |
+| `80` | 门户页面 + 控制面 REST API（`/api/*`）；以太网 `192.168.4.1` 与 Wi-Fi 热点 `192.168.5.1` 共用 |
+| `8081` | 专用上传服务（`/upload`）；以太网 `192.168.4.1:8081` 与 Wi-Fi 热点 `192.168.5.1:8081` 均可访问 |
 
 ### 端口 80 接口一览
 
@@ -391,7 +423,8 @@ POST 接口统一使用 `Content-Type: application/json`；成功通常返回 `{
 
 | 分组 | 字段 | 说明 |
 |---|---|---|
-| 网络 | `ip`、`eth_link` | 本机 IP；以太网链路是否连通 |
+| 网络 | `ip`、`eth_link` | 本机以太网 IP；以太网链路是否连通 |
+| 网络（Wi-Fi 热点） | `wifi_ap_active`、`wifi_ip`、`wifi_clients` | 热点是否已启动；热点 IP（`192.168.5.1`）；当前关联的 Wi-Fi 客户端数量（>0 时 A2DP 音频流自动暂停） |
 | U 盘 | `usb_mounted` | U 盘是否已挂载 |
 | 蓝牙 | `bt_state`、`bt_state_text` | 0 待初始化 / 1 扫描中 / 2 就绪 / 3 连接中 / 4 已连接 / 5 断开中 |
 | 蓝牙 | `bt_connected`、`media_started` | A2DP 是否已连接 / 媒体流是否已启动 |
@@ -411,6 +444,7 @@ POST 接口统一使用 `Content-Type: application/json`；成功通常返回 `{
 | 曲库 | `song_count`、`lib_ver` | 曲目总数；曲库版本号（曲库变化即递增，页面据此重新拉取） |
 | 上传 | `uploading`、`upload_name`、`upload_total`、`upload_received` | 是否有上传进行中及进度 |
 | 存储 | `usb_free_bytes`、`usb_total_bytes` | U 盘剩余/总容量（字节） |
+| 内存诊断 | `int_free`、`int_largest`、`int_min`、`psram_free` | 内部 RAM 当前空闲 / 最大连续块 / 历史最低空闲 / PSRAM 空闲（字节），用于排查并发内存压力 |
 
 `/api/status` 不再包含曲目明细，曲目列表通过 `/api/songs` 按需分页获取，避免大曲库时轮询负载过高。
 
@@ -465,6 +499,7 @@ Content-Length: <字节数>
 | HTTP 状态 | 触发条件 |
 |---|---|
 | `400 Bad Request` | 缺少文件名 / URL 编码无效 / 文件名非法（含斜杠、冒号、星号、问号、双引号、尖括号、竖线等字符，或含控制字符、首尾空格/点）/ 非 `.mp3`/`.flac` / 文件名超过 120 字节 / 空文件 / 大小与请求不一致 / 文件头不是有效 MP3 或 FLAC / 连接中断未传完 |
+| `408 Request Timeout` | 客户端超过 15 秒没有发送新的数据（连接停滞），服务端中止上传并清理临时文件 |
 | `405 Method Not Allowed` | 非 PUT/POST/OPTIONS |
 | `409 Conflict` | 同名文件过多（序号尝试到 999 仍冲突） |
 | `413 Payload Too Large` | 文件超过 200 MB |
@@ -495,6 +530,11 @@ curl --noproxy '*' -X POST -H "Content-Type: application/json" -d '{}' http://19
 # 上传文件（端口 8081，文件名需 URL 编码，可用 Python 生成）
 curl --noproxy '*' -X PUT --data-binary @song.mp3 \
   "http://192.168.4.1:8081/upload?name=song.mp3&size=$(stat -c%s song.mp3)"
+
+# 通过 Wi-Fi 热点访问（电脑/手机连接 ESP32-S31-Music 后）
+curl --noproxy '*' http://192.168.5.1/api/status
+curl --noproxy '*' -X PUT --data-binary @song.mp3 \
+  "http://192.168.5.1:8081/upload?name=song.mp3&size=$(stat -c%s song.mp3)"
 ```
 
 ---
@@ -511,8 +551,10 @@ curl --noproxy '*' -X PUT --data-binary @song.mp3 \
 | `CONFIG_BT_BLUEDROID_ENABLED=y`、`CONFIG_BT_CLASSIC_ENABLED=y`、`CONFIG_BT_A2DP_ENABLE=y`、`CONFIG_BT_SMP_ENABLE=y` | Bluedroid 经典蓝牙 A2DP Source 与配对支撑 |
 | `CONFIG_BT_BLE_ENABLED=n`、`CONFIG_BT_SPP_ENABLED=n` | 关闭不需要的 BLE/SPP，减少资源占用 |
 | `CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048`、`CONFIG_HTTPD_MAX_URI_LEN=1024` | 长文件名查询参数支持 |
-| `CONFIG_LWIP_MAX_SOCKETS=16` | 两个 HTTP 服务与状态轮询的并发 socket 余量 |
+| `CONFIG_LWIP_MAX_SOCKETS=20` | 两个 HTTP 服务、DNS 劫持与门户探测的并发 socket 余量 |
 | `CONFIG_ETH_ENABLED=y`、`CONFIG_ETH_EMAC_RGMII_TX_CLK_SRC_APLL=y` | 以太网 EMAC；**RGMII 时钟必须选 APLL**（PSRAM 启用后 MPLL 锁 400 MHz 无法产生 125 MHz RGMII TX 时钟） |
+| `CONFIG_ESP_COEX_ENABLED=y`、`CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`、`CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_1=y` | 蓝牙/Wi-Fi 软件共存；Wi-Fi 任务固定 Core 1，经典蓝牙/Bluedroid 在 Core 0 |
+| `CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM=y` | USB Host DMA 缓冲放 PSRAM，避免 Wi-Fi + A2DP + MSC 并发时内部 RAM 不足 |
 | `CONFIG_FATFS_LFN_HEAP=y`、`CONFIG_FATFS_API_ENCODING_UTF_8=y` | 中文长文件名支持 |
 
 > 以上为最小关键集；完整生效配置在 `sdkconfig` 中（已随仓库提交）。修改配置可使用 `idf.py menuconfig`，或修改 `sdkconfig.defaults` 后删除 `sdkconfig` 重新 `set-target` 生成。
@@ -542,9 +584,16 @@ curl --noproxy '*' -X PUT --data-binary @song.mp3 \
 | `UPLOAD_MAX_BYTES` | `main/upload_server.c` | 200 MB | 单文件上限 |
 | `UPLOAD_CHUNK` | `main/upload_server.c` | 8192 | 收发缓冲块大小 |
 | `UPLOAD_FREE_RESERVE` | `main/upload_server.c` | 1 MB | 剩余空间安全余量 |
-| `UPLOAD_THROTTLE_MS` | `main/upload_server.c` | 15 ms/块 | 播放中限速（约 530 KB/s） |
+| `UPLOAD_ETH_PLAY_KBPS` | `main/upload_server.c` | 530 | 以太网播放中上传限速（KB/s）；未播放不限速 |
+| `UPLOAD_WIFI_PLAY_KBPS` / `UPLOAD_WIFI_IDLE_KBPS` | `main/upload_server.c` | 160 / 800 | Wi-Fi 热点上传限速（KB/s）：播放中更保守 / 空闲 |
+| `UPLOAD_IDLE_TIMEOUT_MS` | `main/upload_server.c` | 15000 ms | 上传无新数据超时，超时后清理临时文件并返回 408 |
 | `UPLOAD_MAX_NAME` | `main/upload_server.c` | 120 字节 | 上传文件名长度上限（约 40 个汉字） |
 | `UPLOAD_PROBE_DELAY_MS` | `main/upload_server.c` | 3000 ms | 空闲时剩余空间探测周期 |
+| `WIFI_AP_SSID` | `main/wifi_portal.c` | `ESP32-S31-Music` | 热点名称（固定，开放无密码） |
+| `WIFI_AP_CHANNEL` / `WIFI_AP_MAX_CONN` | `main/wifi_portal.c` | 11 / 4 | 热点固定信道 / 最大客户端数 |
+| `WIFI_AP_IP_STR` | `main/wifi_portal.c` | `192.168.5.1` | 热点网段 `192.168.5.1/24`（独立于以太网 `192.168.4.1/24`） |
+| `DNS_TTL_SECONDS` | `main/wifi_portal.c` | 60 | DNS 劫持应答 TTL |
+| `WIFI_PORTAL_IDLE_MS` | `main/bt_a2dp.c` | 1000 ms | 最后一个 Wi-Fi 客户端离开后的 A2DP 恢复宽限期 |
 | `SONG_PAGE`（前端） | `main/portal/index.html` | 50 | 曲库每页条数 |
 | `SONGS_PAGE_DEFAULT` / `SONGS_PAGE_MAX` | `main/eth_portal.c` | 50 / 200 | `/api/songs` 默认与最大分页 |
 | `SCAN_WAIT_MS`（前端） | `main/portal/index.html` | 14000 ms | 扫描期间暂停轮询的等待时间 |
@@ -566,10 +615,11 @@ curl --noproxy '*' -X PUT --data-binary @song.mp3 \
 - 查看日志：`idf.py -p COM3 monitor`，退出的快捷键是 `Ctrl+]`
 - 常用日志 TAG：
   - `APP_MAIN`：启动流程完成提示
-  - `bt_a2dp` / `AVRCP_CT`：扫描、配对、连接、协商（`Set SBC pref`、`Negotiated SBC: ...`）、音量
+  - `bt_a2dp` / `AVRCP_CT`：扫描、配对、连接、协商（`Set SBC pref`、`Negotiated SBC: ...`）、音量；Wi-Fi 客户端活动触发的共存让出（`Wi-Fi portal busy -> suspend A2DP`、`Wi-Fi portal idle -> resume A2DP`）
   - `mp3_player`：曲库扫描（`Found N audio song(s)`）、播放（`Playing '...'`）、重采样（`Resampler: ...`）、切歌
   - `USB_DRIVE`：U 盘挂载/卸载与文件系统诊断（MBR/GPT/exFAT 提示）
-  - `UPLOAD`：上传成功/失败与空间信息
+  - `UPLOAD`：上传开始/成功/失败、慢块与超时（`Upload start`、`Uploaded`、`Upload stalled`、`Upload timed out`）、空间信息
+  - `WIFI_AP`：热点启动、Wi-Fi 客户端加入/离开（含 `reason`）、DNS 劫持与 HTTP 门户
   - `ETH_PORTAL`：以太网初始化、静态 IP
 - 日志中的协商结果示例：
 
@@ -614,8 +664,9 @@ I (xxxx) bt_a2dp: Negotiated SBC: 44100 Hz, JointStereo (2 ch), 16 blocks, 8 sub
 | 提示「U 盘剩余空间不足」 | 清理 U 盘空间；上传要求至少剩余文件大小 + 1 MB |
 | 提示「仅支持 .mp3 / .flac 文件」或「文件名不合法」 | 仅支持这两类格式；文件名不能含斜杠、反斜杠、冒号、星号、问号、引号、尖括号、竖线和控制字符，不能以点开头或以空格/点结尾，最长 120 字节 |
 | 提示「文件头无效」/「不是有效的音频文件」 | 文件本身不是合法 MP3/FLAC 或已损坏 |
-| 上传停在进度条不动 | 检查网线；若浏览器/系统有代理，请将 `192.168.4.*` 加入代理绕过（上传走 8081 端口）；确认 U 盘中途未被拔出 |
-| 上传速度慢 | 播放中会限速到约 530 KB/s 防止断音；未连接蓝牙/未播放时上传更快 |
+| 上传停在进度条不动 | 检查网络；若浏览器/系统有代理，请将 `192.168.4.*`（热点为 `192.168.5.*`）加入代理绕过（上传走 8081 端口）；确认 U 盘中途未被拔出。若客户端 15 秒没有任何数据，服务端会自动中止并清理临时文件（返回 408），重新上传即可 |
+| 上传速度慢 | 以太网播放中限速约 530 KB/s；Wi-Fi 热点播放中约 160 KB/s（空闲约 800 KB/s），未连接蓝牙/未播放时更快 |
+| Wi-Fi 上传时音乐暂停 | 正常现象：Wi-Fi 客户端在线期间 A2DP 主动暂停让出 2.4G 空口，所有 Wi-Fi 客户端断开约 1 秒后自动恢复，蓝牙连接保持 |
 | 上传成功但曲库未出现新歌 | 网页会自动刷新曲库；若仍不显示，等待当前曲目播完或查看 `lib_ver` 是否变化；也可以强制刷新页面（Ctrl+F5） |
 
 ### 6. 播放有卡顿 / 破音
@@ -633,21 +684,31 @@ I (xxxx) bt_a2dp: Negotiated SBC: 44100 Hz, JointStereo (2 ch), 16 blocks, 8 sub
 - 固件优先按 44.1 kHz → 48 kHz → 32 kHz → 16 kHz 枚举；若拿到非 44.1 kHz，说明音响仅通告/接受了其他采样率，此时 `mp3_player` 会自动按协商采样率重采样。
 - 页面显示的 SBC 参数直接来自 `ESP_A2D_AUDIO_CFG_EVT` 回调的协商结果，以页面为准。
 
+### 9. Wi-Fi 热点 / 强制门户问题
+| 现象 | 处理 |
+|---|---|
+| 搜索不到或连接热点失败 | 热点始终开启，固定信道 11 / 20 MHz；A2DP 正在播放时热点信标/关联帧会与蓝牙流竞争，首次关联可能需要重试一两次（连接成功后音频会自动暂停让出空口，页面 `wifi_clients` 变为 1）；若长时间无法关联，可断开蓝牙后重试或靠近开发板 |
+| 连接后没有自动弹出登录门户 | 手动打开浏览器访问 `http://192.168.5.1`；Windows 提示「无 Internet」属正常（热点不转发外网）；若开启系统代理/VPN/私人 DNS 可能影响跳转，请关闭后重试 |
+| 连接热点后音乐暂停了 | 预期行为：Wi-Fi 客户端在线期间 A2DP 媒体流自动暂停（蓝牙连接/配对/音响保持不断开），所有 Wi-Fi 客户端离开约 1 秒后自动恢复播放 |
+| 热点名称或密码能否修改 | 热点固定为开放热点 `ESP32-S31-Music`（无密码），页面不提供查看/修改入口 |
+| 热点能上网吗 | 不能，热点仅用于访问本机门户/上传服务，不提供路由转发 |
+
 ---
 
 ## 已知限制
 
-- **不支持 Wi-Fi 热点 / 强制门户**：网络仅提供以太网直连静态 IP；开发板不运行 DHCP 服务。
+- **Wi-Fi 热点与蓝牙共存限制（重要）**：热点常开且独立于蓝牙连接状态，但 esp32s31 的 2.4 GHz 射频由蓝牙与 Wi-Fi 共享；实测 A2DP 持续发送音频时 SoftAP 丢包严重。因此**只要有 Wi-Fi 客户端处于关联状态（含手机/电脑在后台保持连接），A2DP 音频流会被自动暂停**，直到所有 Wi-Fi 客户端离开约 1 秒后才恢复播放。暂停期间蓝牙 ACL 连接、配对信息和音响连接保持不断开（不会掉线），但音乐会停；如果希望持续听歌，请断开连接热点的设备。
+- **Wi-Fi 热点能力限制**：单开放热点（无密码、无鉴权），SSID 固定 `ESP32-S31-Music`、信道固定 11 / HT20、最多 4 个客户端、DHCP 固定 `192.168.5.0/24`，页面不支持修改热点配置；仅提供本地门户与上传，不转发外网。
 - **U 盘限制**：仅支持 MBR + FAT32/FAT16；不支持 exFAT / NTFS / GPT；同时只能挂载一个 U 盘；仅扫描根目录、不递归子目录。
 - **曲库容量**：最多 64 首（`MAX_SONGS`）；曲目列表存在内部 RAM 静态结构中。
 - **音频格式限制**：蓝牙仅支持 SBC 编码；FLAC 仅支持原生 FLAC（不支持 Ogg FLAC）；FLAC 24-bit 输出会转为 16-bit；最高支持 96 kHz 输入（经重采样）。
 - **音质**：SBC 有损编码且 MP3 音源本身有损，达不到 CD 级无损标准。
-- **上传**：单文件最大 200 MB；不支持断点续传（中断后临时文件被删除需重传）；同一时间只处理一个上传；无鉴权；重名自动加序号不支持选择覆盖。
+- **上传**：单文件最大 200 MB；不支持断点续传（中断后临时文件被删除需重传）；同一时间只处理一个上传；无鉴权；重名自动加序号不支持选择覆盖；连接中断或 15 秒无新数据会自动取消上传并清理临时文件；Wi-Fi 上传限速更低（播放中约 160 KB/s，空闲约 800 KB/s）。
 - **删除功能**：网页不提供删除 U 盘曲目的能力，请拔下 U 盘在电脑上管理文件。
 - **播放控制**：网页不提供上一首/下一首/暂停/播放按钮（固件内置的播放器命令接口存在，但页面仅展示状态）；不支持从网页点选曲目播放，播放顺序由随机洗牌决定；无 AVRCP 遥控器（音响侧）播放控制实现，仅支持音量。
-- **多客户端**：状态轮询与曲库分页按单个浏览器页面设计，未做多客户端权限区分。
-- **安全**：无登录鉴权，适用于电脑与开发板点对点直连的可信环境；不要将网口接入公共网络。
-- **断电 / 拔盘保护**：上传中断电可能残留 `/usb/.upload.tmp`（不影响曲库扫描，下次上传会覆盖）；建议上传完成后再断电。
+- **多客户端**：状态轮询与曲库分页按单个浏览器页面设计，未做多客户端权限区分；Wi-Fi 热点最多同时接入 4 个客户端。
+- **安全**：以太网与 Wi-Fi 均无登录鉴权，热点为开放网络，附近设备均可连接访问门户与上传接口；仅适用于可信环境，不要将网口接入公共网络。
+- **断电 / 拔盘保护**：上传中断电可能残留 `/usb/.upload.tmp`（不影响曲库扫描，下次上传会覆盖）；异常断连/超时会自动清理该临时文件；建议上传完成后再断电。
 
 ---
 

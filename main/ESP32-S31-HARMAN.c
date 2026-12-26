@@ -6,6 +6,7 @@
 #include "mp3_player.h"
 #include "bt_a2dp.h"
 #include "eth_portal.h"
+#include "wifi_portal.h"
 #include "usb_drive.h"
 #include "upload_server.h"
 
@@ -33,6 +34,10 @@ void app_main(void)
 
     /* Second HTTP server (port 8081) dedicated to music uploads */
     upload_server_init();
+
+    /* Always-on open Wi-Fi SoftAP (192.168.5.1/24) + DNS hijack for the captive portal.
+       Independent from BT: BT events never start/stop/reconfigure Wi-Fi. */
+    wifi_portal_init();
 
     /* Classic Bluetooth A2DP Source + AVRCP Controller */
     bt_a2dp_init();
